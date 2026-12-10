@@ -747,9 +747,9 @@ and paste the key.
 [RenderBoy](https://renderboy.dev) renders the open scene with Cycles on cloud GPUs, paid from your own
 RenderBoy credit. Tick **RenderBoy** under **Cloud Rendering** in the sidebar and click
 **Connect RenderBoy**: your browser opens with a code to approve, and Blender is connected within a few
-seconds, with no key to copy. The sidebar then shows the account and its credit on one row, with buttons to refresh
-the credit, add credit and disconnect, and below it the render in progress (with its job page and **Cancel**) or the
-last render's result. A render that fails or is refused says why there too; hover or click it for the fix.
+seconds, with no key to copy. The sidebar then shows your credit (kept up to date while the panel is open), **Add
+credit** and **Disconnect** (its tooltip names the account), and below them the render in progress (with its job page
+and **Cancel**) or the last render's result. A render that fails or is refused says why there too; hover or click it for the fix.
 
 Ask for the final render ("render frames 1-120 in the cloud with 4 GPUs, at most $5") and the AI asks you to
 confirm the frames, GPUs and spend limit, since every render is a paid job; previews stay free and local.

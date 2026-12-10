@@ -7869,7 +7869,10 @@ _renderboy_threads = set()
 _renderboy_last_error = {}
 # "epoch" counts the accounts this session: work started for an earlier one
 # (Disconnect, or another account connected) is dropped when it answers.
-_renderboy_ui = {"dirty": False, "epoch": 0}
+# "refreshed_at": when /v1/me was last asked (time.monotonic()).
+_renderboy_ui = {"dirty": False, "epoch": 0, "refreshed_at": float("-inf")}
+# The panel reloads the credit when it is shown and it is older than this.
+RENDERBOY_CREDIT_REFRESH_S = 60.0
 
 
 def renderboy_error(code, message, fix):
@@ -8281,6 +8284,7 @@ def renderboy_start_login(device_name=None):
 
 
 def _renderboy_account_worker(client):
+    _renderboy_ui["refreshed_at"] = time.monotonic()
     data, error = client.request("GET", "/v1/me")
     if not _renderboy_current(client):
         return
@@ -8304,8 +8308,30 @@ def renderboy_refresh_account():
     """Ask /v1/me for the email and credit, off the main thread."""
     client = renderboy_client()
     if client.token:
+        _renderboy_ui["refreshed_at"] = time.monotonic()
         _renderboy_spawn(_renderboy_account_worker, client)
         _renderboy_wake()
+
+
+def renderboy_refresh_if_stale(clock=time.monotonic):
+    """Reload the credit if the last load is older than RENDERBOY_CREDIT_REFRESH_S.
+    Called by the panel as it draws, so only while it is on screen."""
+    if clock() - _renderboy_ui.get("refreshed_at", float("-inf")) >= RENDERBOY_CREDIT_REFRESH_S:
+        renderboy_refresh_account()
+
+
+def _renderboy_credit_timer():
+    """Every RENDERBOY_CREDIT_REFRESH_S while the add-on is enabled: redraw the
+    sidebar, so the panel, if it is on screen, reloads a stale credit as it
+    draws. Nothing is asked of RenderBoy while the panel isn't shown."""
+    if _renderboy_stop.is_set():
+        return None
+    if _renderboy_ui.get("refreshed_at") == float("-inf"):
+        # The add-on was just enabled: load the credit now.
+        with suppress(Exception):
+            renderboy_refresh_account()
+    _premium_tag_redraw()
+    return RENDERBOY_CREDIT_REFRESH_S
 
 
 def _renderboy_logout_worker(client):
@@ -8333,6 +8359,14 @@ def renderboy_credit_label():
     if account.get("credit_usd") is None:
         return ""
     return f"${float(account['credit_usd']):,.2f}"
+
+
+def renderboy_disconnect_tooltip():
+    """The Disconnect button's tooltip, which names the account."""
+    prefs = _premium_prefs()
+    email = _renderboy_account.get("email") or (getattr(prefs, "renderboy_email", "") if prefs else "")
+    return (f"Disconnect {email}" if email else "Disconnect") + \
+        ": sign this Blender out of RenderBoy and forget its token"
 
 
 def renderboy_no_credit():
@@ -9050,52 +9084,13 @@ def renderboy_shutdown():
         _renderboy_login.cancel()
         _renderboy_login = None
     with suppress(Exception):
-        if bpy.app.timers.is_registered(_renderboy_timer):
-            bpy.app.timers.unregister(_renderboy_timer)
+        for timer in (_renderboy_timer, _renderboy_credit_timer):
+            if bpy.app.timers.is_registered(timer):
+                bpy.app.timers.unregister(timer)
 
 
 RENDERBOY_PREPARING = {"preparing": "Packing the scene", "storing": "RenderBoy is storing the scene",
                        "creating": "Creating the job"}
-
-
-def _renderboy_middle(text, keep):
-    """`text` in `keep` characters, the "…" in its middle."""
-    if len(text) <= keep:
-        return text
-    head = max(1, (keep - 1 + 1) // 2)
-    tail = max(0, keep - 1 - head)
-    return text[:head] + "…" + (text[len(text) - tail:] if tail else "")
-
-
-def renderboy_fit_email(email, fits):
-    """The email as it fits, `fits(text)` saying whether it does: whole; else the
-    whole name with the start of the domain cut ("ada.lovelace@…boy.dev", down
-    to "ada.lovelace@…"); else the name cut in its middle ("ada.l…lace@…")."""
-    if fits(email):
-        return email
-    local, at, domain = email.rpartition("@")
-    if not at:
-        local, domain = email, ""
-    for keep in range(len(domain) - 1, -1, -1):
-        text = f"{local}@…{domain[len(domain) - keep:] if keep else ''}"
-        if fits(text):
-            return text
-    suffix = "@…" if at else ""
-    for keep in range(len(local) - 1, 3, -1):
-        text = _renderboy_middle(local, keep) + suffix
-        if fits(text):
-            return text
-    return _renderboy_middle(local, 4) + suffix
-
-
-def _renderboy_text_px(text, ui_scale):
-    """How wide `text` is drawn in the sidebar, in pixels."""
-    try:
-        import blf
-        blf.size(0, bpy.context.preferences.ui_styles[0].widget.points * ui_scale)
-        return blf.dimensions(0, text)[0]
-    except Exception:
-        return len(text) * 7 * ui_scale
 
 
 def _renderboy_draw_job(col, job, error=None):
@@ -9128,9 +9123,9 @@ def _renderboy_draw_error(row, error):
     op.fix = str(error.get("fix") or "")
 
 
-def renderboy_draw_panel(layout, scene, prefs, width=300, ui_scale=1.0):
+def renderboy_draw_panel(layout, scene, prefs):
     """The RenderBoy box under Cloud Rendering: a checkbox row like the other
-    providers', then one quiet row for the account and one for the render."""
+    providers', then the credit, Add credit and Disconnect, and the render."""
     box = layout.box()
     row = box.row()
     row.prop(scene, "blendermcp_use_renderboy", text="")
@@ -9162,34 +9157,27 @@ def renderboy_draw_panel(layout, scene, prefs, width=300, ui_scale=1.0):
         col.operator("blendermcp.renderboy_connect", text="Connect RenderBoy", icon='LINKED')
         return
 
-    # The account: email · credit, then icon buttons.
-    who = (_renderboy_account.get("email") or (getattr(prefs, "renderboy_email", "") if prefs else "")
-           or ("BLENDERMCP_RENDERBOY_TOKEN" if source == "environment" else "Connected"))
-    credit = renderboy_credit_label()
-    suffix = f" · {credit}" if credit else ""
-    # The region's width less its tab column, the panel's and the box's margins
-    # and the icon buttons.
-    buttons = 3 if source == "preferences" else 2
-    room = width - (62 + 22 * buttons) * ui_scale - _renderboy_text_px(suffix, ui_scale)
-    row = col.row(align=True)
-    row.label(text=renderboy_fit_email(who, lambda t: _renderboy_text_px(t, ui_scale) <= room) + suffix)
-    row.operator("blendermcp.renderboy_refresh", text="", icon='FILE_REFRESH')
-    row.operator("blendermcp.renderboy_add_credit", text="", icon='ADD')
-    if source == "preferences":
-        row.operator("blendermcp.renderboy_disconnect", text="", icon='UNLINKED')
-
+    # The credit, loaded again when the panel is shown and it is a minute old;
+    # then Add credit and Disconnect (its tooltip names the account).
+    with suppress(Exception):
+        renderboy_refresh_if_stale()
     with _renderboy_lock:
         last = dict(_renderboy_last_error)
         jobs = sorted(_renderboy_jobs.values(), key=lambda j: j.get("created_at") or "", reverse=True)
         preparing = [dict(s) for s in _renderboy_submissions.values()
                      if s.get("state") in ("preparing", "uploading", "storing", "creating")]
     error = last.get("error") or {}
+    credit = renderboy_credit_label()
+    row = col.row()
     if renderboy_no_credit() or error.get("code") == "NOT_ENOUGH_CREDIT":
-        split = col.split(factor=0.4, align=True)
-        warn = split.row()
-        warn.alert = True
-        warn.label(text="No credit" if renderboy_no_credit() else "Low credit", icon='ERROR')
-        split.operator("blendermcp.renderboy_add_credit", text="Add credit to render")
+        row.alert = True
+        row.label(text="No credit" if renderboy_no_credit() else f"Not enough credit {credit}".strip(), icon='ERROR')
+    else:
+        row.label(text=f"Credit {credit}" if credit else "Credit: loading...")
+    row = col.row(align=True)
+    row.operator("blendermcp.renderboy_add_credit", text="Add credit", icon='ADD')
+    if source == "preferences":
+        row.operator("blendermcp.renderboy_disconnect", text="Disconnect", icon='UNLINKED')
 
     # The current render, else the last one's result.
     running = [j for j in jobs if j.get("state") not in RENDERBOY_FINAL_STATES]
@@ -9266,21 +9254,15 @@ class BLENDERMCP_OT_RenderBoyOpenLink(bpy.types.Operator):
 class BLENDERMCP_OT_RenderBoyDisconnect(bpy.types.Operator):
     bl_idname = "blendermcp.renderboy_disconnect"
     bl_label = "Disconnect RenderBoy"
-    bl_description = "Disconnect: sign this Blender out of RenderBoy and forget its token"
+    bl_description = "Sign this Blender out of RenderBoy and forget its token"
+
+    @classmethod
+    def description(cls, context, properties):
+        return renderboy_disconnect_tooltip()
 
     def execute(self, context):
         renderboy_disconnect()
         self.report({'INFO'}, "Disconnected from RenderBoy.")
-        return {'FINISHED'}
-
-
-class BLENDERMCP_OT_RenderBoyRefresh(bpy.types.Operator):
-    bl_idname = "blendermcp.renderboy_refresh"
-    bl_label = "Refresh RenderBoy Credit"
-    bl_description = "Refresh: load your RenderBoy account and credit again"
-
-    def execute(self, context):
-        renderboy_refresh_account()
         return {'FINISHED'}
 
 
@@ -9347,7 +9329,6 @@ RENDERBOY_CLASSES = (
     BLENDERMCP_OT_RenderBoyOpenLink,
     BLENDERMCP_OT_RenderBoyDisconnect,
     BLENDERMCP_OT_RenderBoyShowError,
-    BLENDERMCP_OT_RenderBoyRefresh,
     BLENDERMCP_OT_RenderBoyCancelJob,
     BLENDERMCP_OT_RenderBoyAddCredit,
 )
@@ -9789,8 +9770,7 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         # Cloud rendering
         layout.separator()
         layout.label(text="Cloud Rendering", icon='RENDER_STILL')
-        renderboy_draw_panel(layout, scene, prefs, context.region.width if context.region else 300,
-                             context.preferences.system.ui_scale)
+        renderboy_draw_panel(layout, scene, prefs)
 
         # Community section
         layout.separator()
@@ -10332,6 +10312,11 @@ def register():
         bpy.utils.register_class(cls)
     for cls in RENDERBOY_CLASSES:
         bpy.utils.register_class(cls)
+    # The RenderBoy credit: loaded once Blender has started, then kept fresh
+    # while the panel is on screen.
+    _renderboy_stop.clear()
+    _renderboy_ui["refreshed_at"] = float("-inf")
+    bpy.app.timers.register(_renderboy_credit_timer, first_interval=2.0)
 
     # Off the register path: no network until Blender has finished starting.
     bpy.app.timers.register(_addon_update_check_on_startup, first_interval=5.0)

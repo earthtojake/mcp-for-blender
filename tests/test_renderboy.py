@@ -591,9 +591,9 @@ class UI:
         return item
 
 
-def _panel(addon, scene, prefs, width=300):
+def _panel(addon, scene, prefs):
     out = []
-    addon.renderboy_draw_panel(UI(out), scene, prefs, width, 1.0)
+    addon.renderboy_draw_panel(UI(out), scene, prefs)
     return out
 
 
@@ -616,20 +616,33 @@ def test_the_panel_is_one_checkbox_row_like_the_other_providers(rb):
     assert not any("GPU" in t or "spend" in t.lower() for t in _texts(panel))
 
 
-def test_the_account_is_one_row_email_and_credit_with_icon_buttons(rb):
-    addon, _fake, scene, prefs = rb()
-    addon._renderboy_account.update(email="ada.lovelace@example.com", credit_usd=2.98)
-    panel = _panel(addon, scene, prefs, width=800)
-    assert "ada.lovelace@example.com · $2.98" in _texts(panel)
-    buttons = [(i.op, i.text) for i in panel if i.kind == "op"]
-    assert buttons == [("blendermcp.renderboy_refresh", ""), ("blendermcp.renderboy_add_credit", ""),
-                       ("blendermcp.renderboy_disconnect", "")]
-    # Narrow, the name stays whole and the domain is cut; narrower, the name is cut in its middle.
-    fits = lambda n: (lambda t: len(t) <= n)
-    assert addon.renderboy_fit_email("ada.lovelace@example.com", fits(24)) == "ada.lovelace@example.com"
-    assert addon.renderboy_fit_email("ada.lovelace@example.com", fits(18)) == "ada.lovelace@….com"
-    assert addon.renderboy_fit_email("ada.lovelace@example.com", fits(14)) == "ada.lovelace@…"
-    assert addon.renderboy_fit_email("ada.lovelace@example.com", fits(12)) == "ada.l…lace@…"
+def test_connected_shows_the_credit_and_labelled_add_credit_and_disconnect(rb):
+    addon, _fake, scene, prefs = rb(FakeRenderBoy(credit=(2.98,)))
+    addon._renderboy_account.update(email="ada@example.com")
+    panel = _panel(addon, scene, prefs)
+    assert "Credit $2.98" in _texts(panel) and not any("ada@" in t for t in _texts(panel))
+    assert [(i.op, i.text) for i in panel if i.kind == "op"] == [("blendermcp.renderboy_add_credit", "Add credit"),
+                                                                ("blendermcp.renderboy_disconnect", "Disconnect")]
+    # The account is named where it matters: on Disconnect.
+    tip = addon.BLENDERMCP_OT_RenderBoyDisconnect.description(None, None)
+    assert tip.startswith("Disconnect ada@example.com")
+    assert not hasattr(addon, "BLENDERMCP_OT_RenderBoyRefresh")
+
+
+def test_the_credit_reloads_when_the_panel_is_shown_at_most_once_a_minute(rb):
+    addon, fake, scene, prefs = rb(FakeRenderBoy(credit=(2.98, 2.97)))
+    me = lambda: fake.routes().count("GET /v1/me")
+    _panel(addon, scene, prefs)
+    assert me() == 1 and addon.renderboy_credit_label() == "$2.98"
+    _panel(addon, scene, prefs)
+    assert me() == 1
+    addon._renderboy_ui["refreshed_at"] -= 61
+    panel = _panel(addon, scene, prefs)
+    assert me() == 2 and "Credit $2.97" in _texts(panel)
+    # The timer only redraws (the panel, if shown, reloads); it loads once when the add-on is enabled.
+    addon._renderboy_ui["refreshed_at"] = float("-inf")
+    assert addon._renderboy_credit_timer() == 60 and me() == 3
+    assert addon._renderboy_credit_timer() == 60 and me() == 3
 
 
 def test_the_sign_in_code_has_a_large_row_of_its_own(rb):
@@ -639,7 +652,7 @@ def test_the_sign_in_code_has_a_large_row_of_its_own(rb):
     addon._renderboy_login = login
     out = []
     root = UI(out)
-    addon.renderboy_draw_panel(root, scene, prefs, 300, 1.0)
+    addon.renderboy_draw_panel(root, scene, prefs)
     code = next(i for i in out if i.text == "W D J B - M J H T")
     assert code.kind == "label"
     assert [i.text for i in out if i.kind == "op"] == ["Open link again", "Cancel"]
@@ -724,14 +737,13 @@ def test_credit_is_refreshed_when_a_render_ends(rb):
 
 
 def test_no_credit_says_so_with_add_credit_and_a_refused_render_too(rb):
-    addon, _fake, scene, prefs = rb()
-    addon._renderboy_account.update(email="ada@example.com", credit_usd=0.0)
+    addon, fake, scene, prefs = rb(FakeRenderBoy(credit=(0.0,)))
     panel = _panel(addon, scene, prefs)
     warning = next(i for i in panel if i.text == "No credit")
     assert warning.alert and warning.icon == "ERROR"
-    assert ("blendermcp.renderboy_add_credit", "Add credit to render") in [(i.op, i.text) for i in panel]
+    assert ("blendermcp.renderboy_add_credit", "Add credit") in [(i.op, i.text) for i in panel]
     addon._renderboy_account.update(credit_usd=4.0)
-    assert not any(i.text in ("No credit", "Low credit") for i in _panel(addon, scene, prefs))
+    assert "Credit $4.00" in _texts(_panel(addon, scene, prefs))
 
     # render_cloud refused for credit: the panel says so, with the button, and the credit is reloaded.
     error = {"code": "NOT_ENOUGH_CREDIT", "message": "Your spare credit is $0.10, which does not cover $0.30.",
@@ -742,8 +754,8 @@ def test_no_credit_says_so_with_add_credit_and_a_refused_render_too(rb):
     assert addon.renderboy_check(submission)["error"] == error
     assert fake.routes()[-1] == "GET /v1/me" and addon._renderboy_account["credit_usd"] == 0.1
     panel = _panel(addon, scene, prefs)
-    assert any(i.text == "Low credit" and i.alert for i in panel)
-    assert ("blendermcp.renderboy_add_credit", "Add credit to render") in [(i.op, i.text) for i in panel]
+    assert any(i.text == "Not enough credit $0.10" and i.alert for i in panel)
+    assert ("blendermcp.renderboy_add_credit", "Add credit") in [(i.op, i.text) for i in panel]
     assert _failure(panel).text == f"Failed: {error['message']}" and _failure(panel).fix == error["fix"]
 
 
