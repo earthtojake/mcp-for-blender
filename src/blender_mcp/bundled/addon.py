@@ -9125,17 +9125,36 @@ def _renderboy_draw_error(row, error):
 
 def renderboy_draw_panel(layout, scene, prefs):
     """The RenderBoy box under Cloud Rendering: a checkbox row like the other
-    providers', then the credit, Add credit and Disconnect, and the render."""
+    providers' with the credit on its right, then the render, then Add credit
+    and Disconnect."""
+    ticked = getattr(scene, "blendermcp_use_renderboy", False)
+    login = _renderboy_login
+    source = renderboy_token_source()
+    signing_in = login is not None and not login.finished
+    connected = ticked and not signing_in and source and not _renderboy_account.get("signed_out")
     box = layout.box()
     row = box.row()
     row.prop(scene, "blendermcp_use_renderboy", text="")
     row.label(text="RenderBoy", icon='RENDER_ANIMATION')
-    if not getattr(scene, "blendermcp_use_renderboy", False):
+    if connected:
+        # The credit, loaded again when the panel is shown and it is a minute old.
+        with suppress(Exception):
+            renderboy_refresh_if_stale()
+        with _renderboy_lock:
+            refused = (_renderboy_last_error.get("error") or {}).get("code") == "NOT_ENOUGH_CREDIT"
+        credit = renderboy_credit_label()
+        right = row.row()
+        right.alignment = 'RIGHT'
+        if renderboy_no_credit():
+            right.alert = True
+            right.label(text="No credit", icon='ERROR')
+        elif credit:
+            right.alert = refused
+            right.label(text=credit)
+    if not ticked:
         return
     col = box.column(align=True)
-    login = _renderboy_login
-    source = renderboy_token_source()
-    if login is not None and not login.finished:
+    if signing_in:
         if login.user_code:
             col.label(text="Approve this code in your browser:")
             code = col.box().row()
@@ -9149,7 +9168,7 @@ def renderboy_draw_panel(layout, scene, prefs):
         row.operator("blendermcp.renderboy_open_link", text="Open link again", icon='URL')
         row.operator("blendermcp.renderboy_cancel_connect", text="Cancel", icon='X')
         return
-    if not source or _renderboy_account.get("signed_out"):
+    if not connected:
         if _renderboy_account.get("signed_out"):
             col.label(text="Disconnected. Connect again.", icon='ERROR')
         elif login is not None and login.message and login.state != "cancelled":
@@ -9157,42 +9176,25 @@ def renderboy_draw_panel(layout, scene, prefs):
         col.operator("blendermcp.renderboy_connect", text="Connect RenderBoy", icon='LINKED')
         return
 
-    # The credit, loaded again when the panel is shown and it is a minute old;
-    # then Add credit and Disconnect (its tooltip names the account).
-    with suppress(Exception):
-        renderboy_refresh_if_stale()
     with _renderboy_lock:
         last = dict(_renderboy_last_error)
         jobs = sorted(_renderboy_jobs.values(), key=lambda j: j.get("created_at") or "", reverse=True)
         preparing = [dict(s) for s in _renderboy_submissions.values()
                      if s.get("state") in ("preparing", "uploading", "storing", "creating")]
     error = last.get("error") or {}
-    credit = renderboy_credit_label()
-    row = col.row()
-    if renderboy_no_credit() or error.get("code") == "NOT_ENOUGH_CREDIT":
-        row.alert = True
-        row.label(text="No credit" if renderboy_no_credit() else f"Not enough credit {credit}".strip(), icon='ERROR')
-    else:
-        row.label(text=f"Credit {credit}" if credit else "Credit: loading...")
-    row = col.row(align=True)
-    row.operator("blendermcp.renderboy_add_credit", text="Add credit", icon='ADD')
-    if source == "preferences":
-        row.operator("blendermcp.renderboy_disconnect", text="Disconnect", icon='UNLINKED')
 
     # The current render, else the last one's result.
     running = [j for j in jobs if j.get("state") not in RENDERBOY_FINAL_STATES]
     if preparing or running:
         col.separator()
-    for submission in preparing:
-        sent, size = submission.get("bytes_sent") or 0, submission.get("size")
-        text = f"Uploading {sent * 100 // size}%" if submission["state"] == "uploading" and size else \
-            RENDERBOY_PREPARING.get(submission["state"], "Preparing")
-        col.label(text=text, icon='EXPORT')
-    for job in running:
-        _renderboy_draw_job(col, job, error if last.get("job_id") == job.get("job_id") else None)
-    if preparing or running:
-        return
-    if error:
+        for submission in preparing:
+            sent, size = submission.get("bytes_sent") or 0, submission.get("size")
+            text = f"Uploading {sent * 100 // size}%" if submission["state"] == "uploading" and size else \
+                RENDERBOY_PREPARING.get(submission["state"], "Preparing")
+            col.label(text=text, icon='EXPORT')
+        for job in running:
+            _renderboy_draw_job(col, job, error if last.get("job_id") == job.get("job_id") else None)
+    elif error:
         col.separator()
         job = next((j for j in jobs if j.get("job_id") == last.get("job_id")), None)
         if job:
@@ -9202,6 +9204,13 @@ def renderboy_draw_panel(layout, scene, prefs):
     elif jobs:
         col.separator()
         _renderboy_draw_job(col, jobs[0])
+
+    # At the bottom of the box: Add credit and Disconnect (its tooltip names the account).
+    col.separator()
+    row = col.row(align=True)
+    row.operator("blendermcp.renderboy_add_credit", text="Add credit", icon='ADD')
+    if source == "preferences":
+        row.operator("blendermcp.renderboy_disconnect", text="Disconnect", icon='UNLINKED')
 
 
 def renderboy_draw_preferences(prefs, layout):

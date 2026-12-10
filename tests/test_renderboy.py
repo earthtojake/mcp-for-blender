@@ -613,6 +613,8 @@ def test_the_panel_is_one_checkbox_row_like_the_other_providers(rb):
     panel = _panel(addon, scene, prefs)
     assert [(i.op, i.text) for i in panel if i.kind == "op"] == [("blendermcp.renderboy_connect",
                                                                  "Connect RenderBoy")]
+    # Not connected: no credit on the title row.
+    assert _texts(panel) == ["blendermcp_use_renderboy", "RenderBoy", "Connect RenderBoy"]
     assert not any("GPU" in t or "spend" in t.lower() for t in _texts(panel))
 
 
@@ -620,7 +622,8 @@ def test_connected_shows_the_credit_and_labelled_add_credit_and_disconnect(rb):
     addon, _fake, scene, prefs = rb(FakeRenderBoy(credit=(2.98,)))
     addon._renderboy_account.update(email="ada@example.com")
     panel = _panel(addon, scene, prefs)
-    assert "Credit $2.98" in _texts(panel) and not any("ada@" in t for t in _texts(panel))
+    # The credit sits on the title row, right of "RenderBoy"; the buttons close the box.
+    assert _texts(panel) == ["blendermcp_use_renderboy", "RenderBoy", "$2.98", "Add credit", "Disconnect"]
     assert [(i.op, i.text) for i in panel if i.kind == "op"] == [("blendermcp.renderboy_add_credit", "Add credit"),
                                                                 ("blendermcp.renderboy_disconnect", "Disconnect")]
     # The account is named where it matters: on Disconnect.
@@ -638,7 +641,7 @@ def test_the_credit_reloads_when_the_panel_is_shown_at_most_once_a_minute(rb):
     assert me() == 1
     addon._renderboy_ui["refreshed_at"] -= 61
     panel = _panel(addon, scene, prefs)
-    assert me() == 2 and "Credit $2.97" in _texts(panel)
+    assert me() == 2 and "$2.97" in _texts(panel)
     # The timer only redraws (the panel, if shown, reloads); it loads once when the add-on is enabled.
     addon._renderboy_ui["refreshed_at"] = float("-inf")
     assert addon._renderboy_credit_timer() == 60 and me() == 3
@@ -678,6 +681,8 @@ def test_a_failed_or_refused_render_shows_in_the_panel_with_its_fix(rb):
     addon.renderboy_submit(idempotency_key="call-2")
     panel = _panel(addon, scene, prefs)
     assert _failure(panel) is None and "Done 2/2 · $0.12" in _texts(panel)
+    # The last result sits above Add credit and Disconnect, which close the box.
+    assert _texts(panel)[-3:] == ["Done 2/2 · $0.12", "Add credit", "Disconnect"]
 
 
 def test_a_job_that_failed_shows_its_message_in_its_row(rb):
@@ -700,7 +705,8 @@ def test_only_the_current_render_shows_while_it_runs(rb):
     addon._renderboy_jobs["job_abc123"] = fake.job("rendering", created_at="2026-12-10")
     panel = _panel(addon, scene, prefs)
     assert "Rendering 0/2 · $0.12" in _texts(panel) and not any(t.startswith("Done") for t in _texts(panel))
-    assert [i.icon for i in panel if i.kind == "op"][-2:] == ["URL", "CANCEL"]
+    # The render's own buttons, then Add credit and Disconnect at the bottom of the box.
+    assert [i.icon for i in panel if i.kind == "op"][-4:] == ["URL", "CANCEL", "ADD", "UNLINKED"]
 
 
 def test_disconnect_and_another_account_forget_the_listed_renders(rb):
@@ -740,10 +746,10 @@ def test_no_credit_says_so_with_add_credit_and_a_refused_render_too(rb):
     addon, fake, scene, prefs = rb(FakeRenderBoy(credit=(0.0,)))
     panel = _panel(addon, scene, prefs)
     warning = next(i for i in panel if i.text == "No credit")
-    assert warning.alert and warning.icon == "ERROR"
+    assert warning.alert and warning.icon == "ERROR" and panel.index(warning) == 2
     assert ("blendermcp.renderboy_add_credit", "Add credit") in [(i.op, i.text) for i in panel]
     addon._renderboy_account.update(credit_usd=4.0)
-    assert "Credit $4.00" in _texts(_panel(addon, scene, prefs))
+    assert _texts(_panel(addon, scene, prefs))[:3] == ["blendermcp_use_renderboy", "RenderBoy", "$4.00"]
 
     # render_cloud refused for credit: the panel says so, with the button, and the credit is reloaded.
     error = {"code": "NOT_ENOUGH_CREDIT", "message": "Your spare credit is $0.10, which does not cover $0.30.",
@@ -754,7 +760,7 @@ def test_no_credit_says_so_with_add_credit_and_a_refused_render_too(rb):
     assert addon.renderboy_check(submission)["error"] == error
     assert fake.routes()[-1] == "GET /v1/me" and addon._renderboy_account["credit_usd"] == 0.1
     panel = _panel(addon, scene, prefs)
-    assert any(i.text == "Not enough credit $0.10" and i.alert for i in panel)
+    assert any(i.text == "$0.10" and i.alert for i in panel)
     assert ("blendermcp.renderboy_add_credit", "Add credit") in [(i.op, i.text) for i in panel]
     assert _failure(panel).text == f"Failed: {error['message']}" and _failure(panel).fix == error["fix"]
 
