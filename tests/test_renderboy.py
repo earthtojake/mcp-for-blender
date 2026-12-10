@@ -1,0 +1,673 @@
+"""Render on RenderBoy: the device sign-in, the upload, submit/check/fetch over a
+mocked HTTP layer, the keys stripped from the uploaded copy, and the MCP tools.
+
+The token lives in the add-on preferences only, and every RenderBoy error
+reaches the model as RenderBoy's own {code, message, fix}.
+"""
+import asyncio
+import importlib.util
+import json
+import os
+import re
+import sys
+import types
+
+import pytest
+
+from conftest import ROOT_ADDON as ADDON
+
+TOKEN = "rb_secrettokenvalue000000000000000"
+API = "https://api.example.test"
+SHA = "a" * 64
+
+
+# ------------------------------------------------------------------ the add-on, with bpy stubbed
+
+def _install_bpy_stubs(monkeypatch, scene, data):
+    bpy = types.ModuleType("bpy")
+    bpy.context = types.SimpleNamespace(
+        scene=scene,
+        preferences=types.SimpleNamespace(addons={}),
+        view_layer=types.SimpleNamespace(update=lambda: None),
+    )
+    bpy.types = types.SimpleNamespace(
+        AddonPreferences=object, Operator=object, Panel=object, Scene=type("Scene", (), {}),
+    )
+
+    def save_as_mainfile(filepath, copy=False, check_existing=True):
+        assert copy, "the open file must never be re-pointed at the copy"
+        with open(filepath, "wb") as f:
+            f.write(b"BLENDER-v502" + b"\0" * 64)
+
+    bpy.ops = types.SimpleNamespace(wm=types.SimpleNamespace(save_as_mainfile=save_as_mainfile, url_open=lambda **_: None))
+    bpy.data = data
+
+    props = types.ModuleType("bpy.props")
+    for name in ("BoolProperty", "EnumProperty", "FloatProperty", "IntProperty", "StringProperty"):
+        setattr(props, name, lambda **_kwargs: None)
+    bpy.props = props
+
+    handlers = types.ModuleType("bpy.app.handlers")
+    handlers.persistent = lambda fn: fn
+    handlers.undo_post, handlers.redo_post, handlers.depsgraph_update_post = [], [], []
+    app = types.ModuleType("bpy.app")
+    app.version = (5, 2, 5)
+    app.version_string = "5.2.5 LTS"
+    app.binary_path = "/opt/blender/blender"
+    app.background = False
+    app.handlers = handlers
+    app.timers = types.SimpleNamespace(is_registered=lambda *_a, **_k: True, register=lambda *_a, **_k: None,
+                                       unregister=lambda *_a, **_k: None)
+    bpy.app = app
+
+    monkeypatch.setitem(sys.modules, "bpy", bpy)
+    monkeypatch.setitem(sys.modules, "bpy.props", props)
+    monkeypatch.setitem(sys.modules, "bpy.app", app)
+    monkeypatch.setitem(sys.modules, "bpy.app.handlers", handlers)
+    monkeypatch.setitem(sys.modules, "mathutils", types.ModuleType("mathutils"))
+
+    requests = types.ModuleType("requests")
+    requests.utils = types.SimpleNamespace(default_headers=dict)
+    requests.exceptions = types.SimpleNamespace(Timeout=TimeoutError)
+
+    def no_network(*_a, **_k):
+        raise AssertionError("tests must not reach the network")
+
+    requests.get = requests.post = requests.request = no_network
+    monkeypatch.setitem(sys.modules, "requests", requests)
+    return bpy
+
+
+class _Prefs(types.SimpleNamespace):
+    pass
+
+
+def _load_addon(monkeypatch, tmp_path, token=TOKEN, use=True, engine="CYCLES", **prefs):
+    monkeypatch.delenv("BLENDERMCP_RENDERBOY_TOKEN", raising=False)
+    monkeypatch.delenv("BLENDERMCP_RENDERBOY_API_URL", raising=False)
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
+    os.makedirs(tmp_path / "tmp", exist_ok=True)
+    scene = types.SimpleNamespace(
+        blendermcp_use_renderboy=use, blendermcp_use_polyhaven=False, blendermcp_use_hyper3d=False,
+        blendermcp_use_sketchfab=False, blendermcp_use_polypizza=False, blendermcp_use_hunyuan3d=False,
+        render=types.SimpleNamespace(engine=engine),
+    )
+    data = types.SimpleNamespace(filepath=str(tmp_path / "shots" / "shot.blend"))
+    bpy = _install_bpy_stubs(monkeypatch, scene, data)
+    name = "blender_mcp_addon_renderboy_test"
+    spec = importlib.util.spec_from_file_location(name, ADDON)
+    addon = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(addon)
+    settings = dict(renderboy_token=token, renderboy_email="", renderboy_max_spend_usd=0.0, renderboy_gpus=4,
+                    renderboy_api_url=API, generation_source="BYOK")
+    settings.update(prefs)
+    prefs_obj = _Prefs(**settings)
+    bpy.context.preferences.addons[name] = types.SimpleNamespace(preferences=prefs_obj)
+    # Workers run inline, so each call finishes what it starts.
+    monkeypatch.setattr(addon, "_renderboy_spawn", lambda fn, *args: fn(*args))
+    return addon, bpy, scene, prefs_obj
+
+
+class _Response:
+    def __init__(self, status_code=200, payload=None, body=b""):
+        self.status_code = status_code
+        self._payload = payload
+        self._body = body
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("not json")
+        return self._payload
+
+    def iter_content(self, chunk_size=1):
+        yield self._body
+
+
+class FakeRenderBoy:
+    """RenderBoy's API as far as the add-on uses it, recording each request."""
+
+    def __init__(self, upload_answers=None, job_states=("queued", "rendering", "done"), job_error=None):
+        self.calls = []
+        self.upload_answers = list(upload_answers or [{"upload": {"state": "ready"}, "parts": []}])
+        self.job_states = list(job_states)
+        self.job_error = job_error
+        self.put_bodies = []
+
+    def job(self, state="queued", **extra):
+        return {"job_id": "job_abc123", "state": state, "detail": f"{state}.", "frames_total": 2,
+                "frames_done": 2 if state == "done" else 0, "page_url": "https://renderboy.dev/jobs/job_abc123",
+                "video_url": "https://files.example.test/v.mp4" if state == "done" else None,
+                "contact_sheet_url": None, "cost_usd": 0.12, "error": None, **extra}
+
+    def request(self, method, url, headers=None, json=None, params=None, data=None, timeout=None, stream=False):
+        self.calls.append({"method": method, "url": url, "headers": headers or {}, "json": json, "params": params,
+                           "data": data})
+        path = url.replace(API, "")
+        if method == "POST" and path == "/v1/uploads":
+            answer = self.upload_answers.pop(0) if len(self.upload_answers) > 1 else self.upload_answers[0]
+            return _Response(200, answer)
+        if method == "PUT":
+            self.put_bodies.append((url, data.read(), dict(headers)))
+            return _Response(200, {"upload": {"state": "ready"}})
+        if method == "POST" and path == "/v1/jobs":
+            if self.job_error:
+                return _Response(402, {"error": self.job_error})
+            return _Response(201, self.job("queued"))
+        if method == "GET" and path == "/v1/jobs/job_abc123":
+            state = self.job_states.pop(0) if len(self.job_states) > 1 else self.job_states[0]
+            return _Response(200, self.job(state))
+        if method == "GET" and path == "/v1/jobs/job_abc123/frames":
+            after = (params or {}).get("after", 0)
+            items = [{"seq": after + 1, "frame": after + 1, "name": f"frames/{after + 1:04d}.png", "size": 3,
+                      "seconds": 1.0, "url": f"https://files.example.test/{after + 1}.png",
+                      "files": [] if after else [{"name": "frames/passes/depth_0001.exr", "size": 3,
+                                                  "url": "https://files.example.test/d.exr"}]}]
+            return _Response(200, {"job": self.job("done"), "items": items, "next": after + 1, "more": after == 0})
+        if method == "GET" and url.startswith("https://files.example.test/"):
+            return _Response(200, body=b"img")
+        if method == "GET" and path == "/v1/me":
+            return _Response(200, {"email": "ada@example.com", "credit_usd": 12.3, "add_credit_url": None})
+        raise AssertionError(f"unexpected {method} {url}")
+
+
+@pytest.fixture
+def rb(monkeypatch, tmp_path):
+    def make(fake=None, **kwargs):
+        addon, bpy, scene, prefs = _load_addon(monkeypatch, tmp_path, **kwargs)
+        fake = fake or FakeRenderBoy()
+        addon.requests.request = fake.request
+
+        def prepare(blender, source, out, run=None):
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with open(source, "rb") as src, open(out, "wb") as dst:
+                dst.write(src.read())
+            return {"stripped": [], "problems": []}, None
+
+        monkeypatch.setattr(addon, "renderboy_prepare_blend", prepare)
+        monkeypatch.setattr(addon, "_renderboy_show", lambda path: "shown")
+        return addon, fake, scene, prefs
+    return make
+
+
+# ------------------------------------------------------------------ device sign-in (RFC 8628)
+
+@pytest.mark.parametrize("status, data, expected", [
+    (200, {"access_token": TOKEN, "token_type": "Bearer"}, "approved"),
+    (400, {"error": "authorization_pending"}, "pending"),
+    (400, {"error": "slow_down"}, "slow_down"),
+    (400, {"error": "access_denied", "error_description": "Declined."}, "denied"),
+    (400, {"error": "expired_token"}, "expired"),
+    (400, {"error": {"code": "EXPIRED_TOKEN", "message": "Expired.", "fix": "Again."}}, "expired"),
+    (429, {}, "retry"),
+    (503, {}, "retry"),
+    (400, {"error": "invalid_client", "error_description": "Unknown client."}, "failed"),
+])
+def test_token_reply_maps_every_rfc_8628_answer(monkeypatch, tmp_path, status, data, expected):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    assert addon.renderboy_token_reply(status, data)[0] == expected
+
+
+class _FakeLoginClient:
+    def __init__(self, replies, authorize=None):
+        self.replies = list(replies)
+        self.polls = []
+        self.authorize = authorize or {"device_code": "dev", "user_code": "WDJB-MJHT", "verification_uri":
+                                       "https://renderboy.dev/device", "verification_uri_complete":
+                                       "https://renderboy.dev/device?code=WDJB-MJHT", "expires_in": 600,
+                                       "interval": 5, "token_endpoint": "https://api.example.test/oauth/token"}
+
+    def device_authorization(self, device_name):
+        return self.authorize, None
+
+    def device_token(self, endpoint, device_code):
+        self.polls.append(device_code)
+        return self.replies.pop(0)
+
+
+def _login(addon, client, clock):
+    return addon.RenderBoyDeviceLogin(client, "adas-laptop", clock=lambda: clock[0], spawn=lambda fn: fn())
+
+
+def _run_until(login, clock, until):
+    for _ in range(10_000):
+        if login.tick() is None or until():
+            return
+        clock[0] += 0.25
+
+
+def test_login_waits_the_interval_slows_down_and_is_approved(monkeypatch, tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    clock = [0.0]
+    client = _FakeLoginClient([("pending", None), ("slow_down", None), ("pending", None),
+                               ("approved", {"access_token": TOKEN, "account": {"email": "ada@example.com"}})])
+    login = _login(addon, client, clock)
+    _run_until(login, clock, lambda: login.state == "waiting")
+    assert login.user_code == "WDJB-MJHT" and login.link.endswith("code=WDJB-MJHT")
+    poll_times = []
+    real_poll = login._poll
+    login._poll = lambda: (poll_times.append(clock[0]), real_poll())[1]
+    _run_until(login, clock, lambda: login.finished)
+    assert login.state == "approved" and login.answer["access_token"] == TOKEN
+    gaps = [b - a for a, b in zip([0.0] + poll_times, poll_times)]
+    # 5 s, then 5 s, then slow_down adds 5 s for good: 10 s, 10 s.
+    assert [round(g) for g in gaps] == [5, 5, 10, 10]
+
+
+@pytest.mark.parametrize("reply, state", [(("denied", "No."), "denied"), (("expired", None), "expired"),
+                                          (("failed", "invalid_client"), "failed")])
+def test_login_ends_when_declined_expired_or_refused(monkeypatch, tmp_path, reply, state):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    clock = [0.0]
+    login = _login(addon, _FakeLoginClient([("pending", None), reply]), clock)
+    _run_until(login, clock, lambda: login.finished)
+    assert login.state == state and login.message and login.answer is None
+
+
+def test_login_expires_on_its_own_clock_and_can_be_cancelled(monkeypatch, tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    clock = [0.0]
+    client = _FakeLoginClient([("pending", None)] * 1000)
+    client.authorize = {**client.authorize, "expires_in": 30}
+    login = _login(addon, client, clock)
+    _run_until(login, clock, lambda: login.finished)
+    assert login.state == "expired" and clock[0] <= 31 and len(client.polls) <= 6
+
+    clock = [0.0]
+    login = _login(addon, _FakeLoginClient([("pending", None)] * 10), clock)
+    _run_until(login, clock, lambda: login.state == "waiting")
+    login.cancel()
+    assert login.tick() is None and login.state == "cancelled"
+
+
+def test_login_discovers_its_endpoints_and_sends_the_client_id(monkeypatch, tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    sent = []
+
+    def request(method, url, headers=None, json=None, params=None, data=None, timeout=None):
+        sent.append((method, url, data, headers))
+        if url.endswith("/.well-known/oauth-authorization-server"):
+            return _Response(200, {"device_authorization_endpoint": "https://auth.example.test/da",
+                                   "token_endpoint": "https://auth.example.test/tok"})
+        if url == "https://auth.example.test/da":
+            return _Response(200, {"device_code": "d1", "user_code": "ABCD-EFGH", "verification_uri": "u",
+                                   "expires_in": 600, "interval": 5})
+        return _Response(400, {"error": "authorization_pending"})
+
+    client = addon.RenderBoyClient(API, http=types.SimpleNamespace(request=request))
+    answer, error = client.device_authorization("adas-laptop")
+    assert error is None and answer["token_endpoint"] == "https://auth.example.test/tok"
+    assert sent[1][2] == {"client_id": "mcp-for-blender", "device_name": "adas-laptop"}
+    assert client.device_token(answer["token_endpoint"], "d1") == ("pending", None)
+    assert sent[2][2]["grant_type"] == "urn:ietf:params:oauth:grant-type:device_code"
+    assert all(h["User-Agent"].startswith("mcp-for-blender/") for *_, h in sent)
+    assert not any("Authorization" in h for *_, h in sent)
+
+
+def test_metadata_without_the_device_grant_falls_back_to_renderboy_paths(monkeypatch, tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+
+    def request(method, url, **_kw):
+        return _Response(200, {"issuer": API, "token_endpoint": API + "/token",
+                               "grant_types_supported": ["authorization_code"]})
+
+    client = addon.RenderBoyClient(API, http=types.SimpleNamespace(request=request))
+    meta, error = client.oauth_metadata()
+    assert error is None
+    assert meta == {"device_authorization_endpoint": API + "/oauth/device_authorization",
+                    "token_endpoint": API + "/oauth/token"}
+
+
+def test_approved_sign_in_is_kept_in_preferences_never_on_the_scene(monkeypatch, tmp_path):
+    addon, _bpy, scene, prefs = _load_addon(monkeypatch, tmp_path, token="")
+    addon.requests.request = FakeRenderBoy().request
+    addon._renderboy_save_login({"access_token": TOKEN, "account": {"email": "ada@example.com", "credit_usd": 3}})
+    assert prefs.renderboy_token == TOKEN and prefs.renderboy_email == "ada@example.com"
+    assert TOKEN not in json.dumps(vars(scene), default=str)
+    source = ADDON.read_text(encoding="utf-8")
+    assert not re.search(r"Scene\.blendermcp_renderboy_(token|key)", source)
+
+
+# ------------------------------------------------------------------ upload: one loop, two shapes
+
+def _blend(tmp_path, size):
+    path = tmp_path / "scene.blend"
+    path.write_bytes(bytes(i % 251 for i in range(size)))
+    return str(path)
+
+
+def test_upload_single_presigned_put_streams_the_whole_file(monkeypatch, tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    fake = FakeRenderBoy(upload_answers=[{"upload": {"state": "uploading"}, "upload_url":
+                                          "https://upload.example.test/put?sig=1"}])
+    client = addon.RenderBoyClient(API, TOKEN, http=fake)
+    path = _blend(tmp_path, 1000)
+    seen = []
+    assert addon.renderboy_upload(client, path, SHA, 1000, "shot.blend", progress=seen.append) is None
+    [(url, body, headers)] = fake.put_bodies
+    assert url.endswith("sig=1") and body == open(path, "rb").read()
+    assert headers["Content-Length"] == "1000" and "Authorization" not in headers
+    assert seen[-1] == 1000
+    assert fake.calls[0]["json"] == {"sha256": SHA, "size": 1000, "name": "shot.blend"}
+
+
+def test_upload_parts_go_at_their_offsets_and_a_failed_part_is_asked_again(monkeypatch, tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    path = _blend(tmp_path, 250)
+    parts = [{"part": 1, "size": 100, "url": "https://up.example.test/p/1"},
+             {"part": 2, "size": 100, "url": "https://up.example.test/p/2"},
+             {"part": 3, "size": 50, "url": "https://up.example.test/p/3"}]
+    fake = FakeRenderBoy(upload_answers=[
+        {"upload": {"state": "uploading"}, "part_size": 100, "parts": parts},
+        {"upload": {"state": "uploading"}, "part_size": 100, "parts": parts[2:]},
+    ])
+    real_put = fake.request
+    failed = []
+
+    def request(method, url, **kw):
+        if method == "PUT" and url.endswith("/p/3") and not failed:
+            failed.append(kw["data"].read())
+            return _Response(503, {"error": {"code": "BACKEND_UNAVAILABLE", "message": "m", "fix": "f"}})
+        return real_put(method, url, **kw)
+
+    client = addon.RenderBoyClient(API, TOKEN, http=types.SimpleNamespace(request=request))
+    assert addon.renderboy_upload(client, path, SHA, 250, "shot.blend") is None
+    data = open(path, "rb").read()
+    sent = {url.rsplit("/", 1)[1]: body for url, body, _h in fake.put_bodies}
+    assert sent == {"1": data[:100], "2": data[100:200], "3": data[200:]}
+    assert [c["url"].rsplit("/", 1)[1] for c in fake.calls if c["method"] == "PUT"] == ["1", "2", "3"]
+
+
+def test_upload_held_already_sends_nothing(monkeypatch, tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    fake = FakeRenderBoy()
+    client = addon.RenderBoyClient(API, TOKEN, http=fake)
+    assert addon.renderboy_upload(client, _blend(tmp_path, 10), SHA, 10, "shot.blend") is None
+    assert not fake.put_bodies
+
+
+def test_upload_reads_from_disk_part_by_part(monkeypatch, tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    path = _blend(tmp_path, 300)
+    piece = addon.RenderBoyFileSlice(path, 100, 150)
+    assert len(piece) == 150
+    chunks = [piece.read(64), piece.read(64), piece.read(64), piece.read(64)]
+    piece.close()
+    assert [len(c) for c in chunks] == [64, 64, 22, 0]
+    assert b"".join(chunks) == open(path, "rb").read()[100:250]
+
+
+# ------------------------------------------------------------------ submit / check / fetch
+
+def test_handlers_exist_only_while_the_box_is_ticked(rb):
+    addon, _fake, scene, _prefs = rb(use=False)
+    server = addon.BlenderMCPServer()
+    reply = server._execute_command_internal({"type": "renderboy_submit", "params": {}})
+    assert reply["status"] == "error" and "Unknown command type" in reply["message"]
+    assert server.get_addon_info()  # base handlers still fine
+    assert addon.get_renderboy_status()["enabled"] is False
+    scene.blendermcp_use_renderboy = True
+    assert addon.get_renderboy_status()["enabled"] is True
+
+
+def test_submit_refuses_without_a_token_newer_blender_or_another_engine(rb):
+    addon, fake, scene, prefs = rb(token="")
+    assert addon.renderboy_submit()["error"]["code"] == "NOT_CONNECTED"
+    prefs.renderboy_token = TOKEN
+    sys.modules["bpy"].app.version = (5, 3, 0)
+    error = addon.renderboy_submit()["error"]
+    assert error["code"] == "BLENDER_TOO_NEW" and "5.2" in error["message"] and error["fix"]
+    sys.modules["bpy"].app.version = (5, 2, 5)
+    scene.render.engine = "BLENDER_EEVEE"
+    assert addon.renderboy_submit()["error"]["code"] == "NOT_CYCLES"
+    assert not fake.calls
+
+
+def test_submit_uploads_creates_one_job_and_check_follows_it(rb):
+    addon, fake, _scene, prefs = rb()
+    prefs.renderboy_max_spend_usd = 5.0
+    reply = addon.renderboy_submit(frames="1-2", idempotency_key="call-1")
+    submission = reply["submission"]
+    assert submission.startswith("rbsub_")
+    [create] = [c for c in fake.calls if c["url"].endswith("/v1/jobs")]
+    sha = create["json"]["blend_sha256"]
+    assert re.fullmatch(r"[0-9a-f]{64}", sha)
+    assert create["json"] == {"idempotency_key": "call-1", "frames": "1-2", "gpus": 4, "max_spend_usd": 5.0,
+                              "blend_sha256": sha}
+    assert create["headers"]["Authorization"] == f"Bearer {TOKEN}"
+    assert create["headers"]["User-Agent"].startswith("mcp-for-blender/")
+    # The follower long-polled until the job ended.
+    polls = [c for c in fake.calls if c["url"].endswith("/v1/jobs/job_abc123")]
+    assert polls and all(c["params"] == {"wait_seconds": 50} for c in polls)
+    assert addon.renderboy_check(submission)["job"]["state"] == "done"
+    assert addon.renderboy_check("job_abc123")["job"]["state"] == "done"
+    # The same call retried gets the same render, never a second job.
+    again = addon.renderboy_submit(frames="1-2", idempotency_key="call-1")
+    assert again["submission"] == submission
+    assert len([c for c in fake.calls if c["url"].endswith("/v1/jobs")]) == 1
+    # The temporary copies are gone.
+    assert not os.listdir(addon.tempfile.gettempdir())
+
+
+def test_agent_values_win_over_the_sidebar_defaults(rb):
+    addon, fake, _scene, prefs = rb()
+    prefs.renderboy_max_spend_usd = 5.0
+    addon.renderboy_submit(gpus=1, max_spend_usd=0.5)
+    [create] = [c for c in fake.calls if c["url"].endswith("/v1/jobs")]
+    assert create["json"]["gpus"] == 1 and create["json"]["max_spend_usd"] == 0.5
+    assert "frames" not in create["json"]
+
+
+def test_no_spend_limit_unless_someone_sets_one(rb):
+    addon, fake, _scene, _prefs = rb()
+    addon.renderboy_submit()
+    [create] = [c for c in fake.calls if c["url"].endswith("/v1/jobs")]
+    assert "max_spend_usd" not in create["json"]
+
+
+def test_renderboy_errors_pass_through_unchanged(rb):
+    error = {"code": "NOT_ENOUGH_CREDIT", "message": "Your credit is $0.10.",
+             "fix": "Add credit at https://renderboy.dev/credits, or set a lower spend limit."}
+    addon, fake, *_ = rb(FakeRenderBoy(job_error=error))
+    submission = addon.renderboy_submit()["submission"]
+    reply = addon.renderboy_check(submission)
+    assert reply["state"] == "failed" and reply["error"] == error
+
+
+def test_fetch_downloads_every_file_next_to_the_blend_and_opens_the_video(rb, tmp_path):
+    addon, fake, *_ = rb()
+    first = addon.renderboy_fetch("job_abc123")
+    folder = str(tmp_path / "shots" / "renders" / "job_abc123")
+    assert first["state"] == "done" and first["folder"] == folder and first["temporary"] is False
+    assert sorted(os.path.relpath(p, folder) for p in first["files"]) == [
+        os.path.join("frames", "0001.png"), os.path.join("frames", "0002.png"),
+        os.path.join("frames", "passes", "depth_0001.exr"), "video.mp4"]
+    assert first["opened"].endswith("video.mp4")
+    # File links are signed: the token never goes to them.
+    downloads = [c for c in fake.calls if c["url"].startswith("https://files.example.test/")]
+    assert downloads and not any("Authorization" in c["headers"] for c in downloads)
+    # The job had ended, so asking again answers from what is on disk.
+    assert addon.renderboy_fetch("job_abc123")["files"] == first["files"]
+
+
+def test_fetch_refuses_names_that_leave_the_folder(monkeypatch, tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    folder = str(tmp_path / "r")
+    assert addon._renderboy_target(folder, "../../x.png") == os.path.join(folder, "x.png")
+    assert addon._renderboy_target(folder, "frames/0001.png") == os.path.join(folder, "frames", "0001.png")
+
+
+# ------------------------------------------------------------------ key stripping
+
+def _scene_string_properties():
+    source = ADDON.read_text(encoding="utf-8")
+    return re.findall(r"bpy\.types\.Scene\.(blendermcp_\w+) = bpy\.props\.StringProperty\(\s*name=\"([^\"]+)\"",
+                      source)
+
+
+def test_every_credential_on_a_scene_matches_the_strip_pattern(monkeypatch, tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    pattern = re.compile(addon.RENDERBOY_SECRET_PROPERTY, re.IGNORECASE)
+    secrets = [name for name, label in _scene_string_properties()
+               if re.search(r"key|secret", label, re.IGNORECASE)]
+    assert len(secrets) >= 9
+    assert all(pattern.match(name) for name in secrets)
+    for kept in ("blendermcp_use_renderboy", "blendermcp_meshy_model", "blendermcp_hunyuan3d_api_url",
+                 "blendermcp_port", "blendermcp_hyper3d_mode"):
+        assert not pattern.match(kept)
+
+
+class _FakeScene:
+    """A scene opened without the add-on: its values among custom properties
+    (Blender 4) or system properties (Blender 5)."""
+
+    def __init__(self, custom, system):
+        self.custom, self.system = custom, system
+
+    def keys(self):
+        return self.custom.keys()
+
+    def __delitem__(self, name):
+        del self.custom[name]
+
+    def bl_system_properties_get(self):
+        return self.system
+
+
+def test_prepare_script_strips_keys_from_both_property_stores_then_packs_bakes_and_saves(monkeypatch,
+                                                                                          tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    custom = {"blendermcp_meshy_api_key": "msy-1", "my_prop": 1}
+    system = {"blendermcp_tripo_api_key": "tsk-1", "blendermcp_hunyuan3d_secret_id": "sid",
+              "blendermcp_use_tripo": True, "blendermcp_hyper3d_api_key": "vibecoding"}
+    scene = _FakeScene(custom, system)
+    ran = []
+    fake_bpy = types.SimpleNamespace(
+        data=types.SimpleNamespace(scenes=[scene]),
+        ops=types.SimpleNamespace(
+            file=types.SimpleNamespace(pack_all=lambda: ran.append("pack")),
+            ptcache=types.SimpleNamespace(bake_all=lambda bake: ran.append(("bake", bake))),
+            wm=types.SimpleNamespace(save_as_mainfile=lambda **kw: ran.append(("save", kw))),
+        ),
+    )
+    out = str(tmp_path / "out.blend")
+    command = addon.renderboy_prepare_command("/opt/blender", "in.blend", out)
+    assert command[:5] == ["/opt/blender", "-b", "--factory-startup", "--disable-autoexec", "in.blend"]
+    monkeypatch.setitem(sys.modules, "bpy", fake_bpy)
+    monkeypatch.setattr(sys, "argv", ["blender"] + command[1:])
+    printed = []
+    monkeypatch.setattr("builtins.print", lambda *a, **k: printed.append(" ".join(map(str, a))))
+    exec(compile(addon.RENDERBOY_PREPARE_SCRIPT, "prepare", "exec"), {})
+    assert dict(custom) == {"my_prop": 1}
+    assert dict(system) == {"blendermcp_use_tripo": True}
+    assert ran == ["pack", ("bake", True), ("save", {"filepath": out, "compress": True, "copy": True})]
+    report = json.loads(printed[-1].split(" ", 1)[1])
+    assert report["stripped"] == ["blendermcp_hunyuan3d_secret_id", "blendermcp_hyper3d_api_key",
+                                  "blendermcp_meshy_api_key", "blendermcp_tripo_api_key"]
+
+
+def test_prepare_reports_blender_failures_in_renderboy_shape(monkeypatch, tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    done = types.SimpleNamespace(returncode=1, stdout="", stderr="Error: File format is not supported")
+    report, error = addon.renderboy_prepare_blend("/opt/blender", "in.blend", str(tmp_path / "o.blend"),
+                                                  run=lambda *a, **k: done)
+    assert report is None and error["code"] == "PREPARE_FAILED" and "not supported" in error["message"]
+
+
+# ------------------------------------------------------------------ the MCP server
+
+class FakeAddon:
+    def __init__(self, replies):
+        self.replies = replies
+        self.calls = []
+
+    def __call__(self, command, params):
+        self.calls.append((command, params))
+        reply = self.replies[command]
+        if callable(reply):
+            return reply(params)
+        return reply.pop(0) if isinstance(reply, list) and len(reply) > 1 else (
+            reply[0] if isinstance(reply, list) else reply)
+
+
+def _no_sleep():
+    ticks = iter(range(0, 100_000))
+
+    async def sleep(_):
+        pass
+
+    return sleep, lambda: next(ticks)
+
+
+def test_server_submit_waits_for_the_job_and_sends_a_fresh_key_each_call():
+    from blender_mcp import renderboy
+    job = {"job_id": "job_abc123", "state": "queued"}
+    send = FakeAddon({"renderboy_submit": {"submission": "rbsub_1", "state": "preparing"},
+                      "renderboy_check": [{"submission": "rbsub_1", "state": "uploading"}, {"job": job}]})
+    sleep, clock = _no_sleep()
+    assert asyncio.run(renderboy.submit(send, "1", 1, 0.5, sleep=sleep, clock=clock)) == {"job": job}
+    asyncio.run(renderboy.submit(send, "1", 1, 0.5, sleep=sleep, clock=clock))
+    keys = [p["idempotency_key"] for c, p in send.calls if c == "renderboy_submit"]
+    assert len(set(keys)) == 2
+    assert send.calls[0] == ("renderboy_submit", {"frames": "1", "gpus": 1, "max_spend_usd": 0.5,
+                                                  "idempotency_key": keys[0]})
+
+
+def test_server_submit_hands_back_the_upload_handle_when_out_of_time():
+    from blender_mcp import renderboy
+    send = FakeAddon({"renderboy_submit": {"submission": "rbsub_1", "state": "uploading"},
+                      "renderboy_check": {"submission": "rbsub_1", "state": "uploading", "bytes_sent": 5}})
+    sleep, clock = _no_sleep()
+    reply = asyncio.run(renderboy.submit(send, None, None, None, wait_seconds=5, sleep=sleep, clock=clock))
+    assert reply["submission"] == "rbsub_1" and "job" not in reply
+
+
+def test_server_follow_answers_on_a_state_change():
+    from blender_mcp import renderboy
+    send = FakeAddon({"renderboy_check": [{"job": None}, {"job": {"state": "queued"}}, {"job": {"state": "queued"}},
+                                          {"job": {"state": "rendering"}}, {"job": {"state": "done"}}]})
+    sleep, clock = _no_sleep()
+    assert asyncio.run(renderboy.follow(send, "job_abc123", 30, sleep=sleep, clock=clock))["job"]["state"] == \
+        "rendering"
+
+
+def test_tools_pass_renderboy_errors_through_unchanged(monkeypatch):
+    from blender_mcp import server
+    error = {"code": "TOO_MANY_GPUS", "message": "This account may use 8 GPUs at once.",
+             "fix": "Ask for max_gpus GPUs or fewer (the error's max_gpus).", "max_gpus": 8}
+    send = FakeAddon({"renderboy_submit": {"error": error}, "renderboy_check": {"error": error},
+                      "renderboy_fetch": {"state": "failed", "error": error}})
+    monkeypatch.setattr(server, "_renderboy_send", send)
+
+    class Ctx:
+        async def report_progress(self, *_a):
+            pass
+
+    for reply in (asyncio.run(server.render_on_renderboy(Ctx(), gpus=20)),
+                  asyncio.run(server.check_render(Ctx(), "job_abc123")),
+                  asyncio.run(server.get_render_result(Ctx(), "job_abc123"))):
+        assert json.loads(reply) == {"error": error}
+
+
+def test_a_switched_off_addon_says_how_to_turn_it_on(monkeypatch):
+    from blender_mcp import server
+
+    class Conn:
+        def send_command(self, command, params=None):
+            raise Exception("Unknown command type: renderboy_submit")
+
+    monkeypatch.setattr(server, "get_blender_connection", lambda: Conn())
+    monkeypatch.setattr(server, "_addon_protocol", lambda: 20)
+
+    class Ctx:
+        async def report_progress(self, *_a):
+            pass
+
+    error = json.loads(asyncio.run(server.render_on_renderboy(Ctx())))["error"]
+    assert error["code"] == "NOT_ENABLED" and "Render on RenderBoy" in error["fix"]
+
+
+def test_render_tool_says_it_is_paid_a_new_job_and_to_ask_first():
+    from blender_mcp import server
+    doc = " ".join(server.render_on_renderboy.__doc__.split())
+    assert "PAID" in doc and "Every call starts a new job" in doc and "ask the user first" in doc
+    assert "never starts a job" in server.check_render.__doc__
