@@ -8657,7 +8657,7 @@ def renderboy_check(job_id=None):
         job_id = submission["job_id"]
     if not RENDERBOY_JOB_ID.match(job_id):
         return {"error": renderboy_error("BAD_REQUEST", "job_id must look like job_7Lx2qPe9.",
-                                         "Pass the job_id render_on_renderboy answered.")}
+                                         "Pass the job handle render_cloud answered.")}
     client = renderboy_client()
     if not client.token:
         return {"error": dict(RENDERBOY_NOT_CONNECTED)}
@@ -8670,6 +8670,30 @@ def renderboy_check(job_id=None):
         _renderboy_follow(client, job_id)
         _renderboy_wake()
     return {"job": job}
+
+
+def _renderboy_cancel_worker(client, job_id):
+    job, error = client.request("POST", f"/v1/jobs/{quote(job_id, safe='')}/cancel")
+    if error:
+        with _renderboy_lock:
+            _renderboy_job_errors[job_id] = error
+    else:
+        _renderboy_remember_job(job)
+        _renderboy_follow(client, job_id)
+    _renderboy_mark_dirty()
+
+
+def renderboy_cancel(job_id):
+    """Ask RenderBoy to stop a job (the panel's Cancel), on a worker. None, or an error."""
+    job_id = str(job_id or "")
+    if not RENDERBOY_JOB_ID.match(job_id):
+        return renderboy_error("BAD_REQUEST", "job_id must look like job_7Lx2qPe9.", "Cancel it on its job page.")
+    client = renderboy_client()
+    if not client.token:
+        return dict(RENDERBOY_NOT_CONNECTED)
+    _renderboy_spawn(_renderboy_cancel_worker, client, job_id)
+    _renderboy_wake()
+    return None
 
 
 def renderboy_output_dir(job_id):
@@ -8748,8 +8772,8 @@ def _renderboy_fetch_worker(client, job_id, fetch):
             update(done=len(paths))
     except Exception as e:
         return update(state="failed", error=renderboy_error(
-            "DOWNLOAD_FAILED", f"Couldn't download the render: {e}", "Call get_render_result again; files "
-            "already downloaded are kept."))
+            "DOWNLOAD_FAILED", f"Couldn't download the render: {e}", "Call render_cloud(job=...) again; "
+            "files already downloaded are kept."))
     update(state="done", files=paths)
 
 
@@ -8794,7 +8818,7 @@ def renderboy_fetch(job_id=None):
         job_id = (_renderboy_submissions.get(job_id) or {}).get("job_id") or job_id
     if not RENDERBOY_JOB_ID.match(job_id):
         return {"error": renderboy_error("BAD_REQUEST", "job_id must look like job_7Lx2qPe9.",
-                                         "Pass the job_id render_on_renderboy answered.")}
+                                         "Pass the job handle render_cloud answered.")}
     client = renderboy_client()
     if not client.token:
         return {"error": dict(RENDERBOY_NOT_CONNECTED)}
@@ -8829,7 +8853,7 @@ def renderboy_fetch(job_id=None):
 
 
 def get_renderboy_status():
-    """Whether render_on_renderboy can run: ticked, connected, and the defaults."""
+    """Whether render_cloud can run: ticked, connected, and the defaults."""
     scene = bpy.context.scene
     if not getattr(scene, "blendermcp_use_renderboy", False):
         return {"enabled": False, "message": (
@@ -8948,8 +8972,11 @@ def renderboy_draw_panel(layout, scene, prefs):
         cost = f" · ${float(job.get('cost_usd') or 0):.2f}"
         col.label(text=f"{state.capitalize()}{frames}{cost}",
                   icon='CHECKMARK' if state == "done" else 'ERROR' if state == "failed" else 'RENDER_ANIMATION')
+        row = col.row(align=True)
         if job.get("page_url"):
-            col.operator("wm.url_open", text="Open job page", icon='URL').url = job["page_url"]
+            row.operator("wm.url_open", text="Open job page", icon='URL').url = job["page_url"]
+        if state not in RENDERBOY_FINAL_STATES and state != "stopping":
+            row.operator("blendermcp.renderboy_cancel_job", text="Cancel", icon='CANCEL').job_id = job["job_id"]
 
 
 def renderboy_draw_preferences(prefs, layout):
@@ -9021,6 +9048,25 @@ class BLENDERMCP_OT_RenderBoyRefresh(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class BLENDERMCP_OT_RenderBoyCancelJob(bpy.types.Operator):
+    bl_idname = "blendermcp.renderboy_cancel_job"
+    bl_label = "Cancel Render"
+    bl_description = "Stop this render. Frames already rendered are kept, and the time its GPUs ran is billed"
+    bl_options = {'INTERNAL'}
+
+    job_id: bpy.props.StringProperty()
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
+    def execute(self, context):
+        error = renderboy_cancel(self.job_id)
+        if error:
+            self.report({'ERROR'}, error["message"])
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
 class BLENDERMCP_OT_RenderBoyAddCredit(bpy.types.Operator):
     bl_idname = "blendermcp.renderboy_add_credit"
     bl_label = "Add RenderBoy Credit"
@@ -9037,6 +9083,7 @@ RENDERBOY_CLASSES = (
     BLENDERMCP_OT_RenderBoyOpenLink,
     BLENDERMCP_OT_RenderBoyDisconnect,
     BLENDERMCP_OT_RenderBoyRefresh,
+    BLENDERMCP_OT_RenderBoyCancelJob,
     BLENDERMCP_OT_RenderBoyAddCredit,
 )
 #endregion

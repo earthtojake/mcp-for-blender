@@ -153,6 +153,9 @@ class FakeRenderBoy:
             if self.job_error:
                 return _Response(402, {"error": self.job_error})
             return _Response(201, self.job("queued"))
+        if method == "POST" and path == "/v1/jobs/job_abc123/cancel":
+            self.job_states = ["cancelled"]
+            return _Response(200, self.job("stopping"))
         if method == "GET" and path == "/v1/jobs/job_abc123":
             state = self.job_states.pop(0) if len(self.job_states) > 1 else self.job_states[0]
             return _Response(200, self.job(state))
@@ -489,6 +492,15 @@ def test_fetch_downloads_every_file_next_to_the_blend_and_opens_the_video(rb, tm
     assert addon.renderboy_fetch("job_abc123")["files"] == first["files"]
 
 
+def test_panel_cancel_stops_the_job_and_follows_it_to_cancelled(rb):
+    addon, fake, *_ = rb(FakeRenderBoy(job_states=("rendering",)))
+    assert addon.renderboy_cancel("job_abc123") is None
+    [cancel] = [c for c in fake.calls if c["url"].endswith("/cancel")]
+    assert cancel["method"] == "POST" and cancel["headers"]["Authorization"] == f"Bearer {TOKEN}"
+    assert addon.renderboy_check("job_abc123")["job"]["state"] == "cancelled"
+    assert addon.renderboy_cancel("nope")["code"] == "BAD_REQUEST"
+
+
 def test_fetch_refuses_names_that_leave_the_folder(monkeypatch, tmp_path):
     addon, *_ = _load_addon(monkeypatch, tmp_path)
     folder = str(tmp_path / "r")
@@ -588,64 +600,111 @@ class FakeAddon:
         return reply.pop(0) if isinstance(reply, list) and len(reply) > 1 else (
             reply[0] if isinstance(reply, list) else reply)
 
+    def sent(self, command):
+        return [p for c, p in self.calls if c == command]
 
-def _no_sleep():
-    ticks = iter(range(0, 100_000))
 
-    async def sleep(_):
+class Ctx:
+    async def report_progress(self, *_a):
         pass
 
-    return sleep, lambda: next(ticks)
+
+@pytest.fixture
+def cloud(monkeypatch, tmp_path):
+    """render_cloud against a fake addon, its pending renders in tmp_path.
+    fast() makes every wait end at once; slow() makes it run out of time."""
+    from blender_mcp import renderboy, server
+    pending = tmp_path / "pending-renders.json"
+    monkeypatch.setattr(server, "_pending_renders", lambda: renderboy.Pending(pending))
+
+    def use(replies, poll=0.0):
+        send = FakeAddon(replies)
+        monkeypatch.setattr(server, "_renderboy_send", send)
+        monkeypatch.setattr(renderboy, "POLL_INTERVAL_S", poll)
+        return send
+
+    def call(**kwargs):
+        return json.loads(asyncio.run(server.render_cloud(Ctx(), **kwargs)))
+
+    return types.SimpleNamespace(use=use, call=call, pending=lambda: renderboy.Pending(pending)._load())
 
 
-def test_server_submit_waits_for_the_job_and_sends_a_fresh_key_each_call():
-    from blender_mcp import renderboy
-    job = {"job_id": "job_abc123", "state": "queued"}
-    send = FakeAddon({"renderboy_submit": {"submission": "rbsub_1", "state": "preparing"},
-                      "renderboy_check": [{"submission": "rbsub_1", "state": "uploading"}, {"job": job}]})
-    sleep, clock = _no_sleep()
-    assert asyncio.run(renderboy.submit(send, "1", 1, 0.5, sleep=sleep, clock=clock)) == {"job": job}
-    asyncio.run(renderboy.submit(send, "1", 1, 0.5, sleep=sleep, clock=clock))
-    keys = [p["idempotency_key"] for c, p in send.calls if c == "renderboy_submit"]
-    assert len(set(keys)) == 2
-    assert send.calls[0] == ("renderboy_submit", {"frames": "1", "gpus": 1, "max_spend_usd": 0.5,
-                                                  "idempotency_key": keys[0]})
+JOB = {"job_id": "job_abc123", "state": "queued", "frames_total": 2, "frames_done": 0, "cost_usd": 0.0,
+       "page_url": "https://renderboy.dev/jobs/job_abc123"}
+DONE = {**JOB, "state": "done", "frames_done": 2, "cost_usd": 0.12}
+FETCHED = {"state": "done", "folder": "/shots/renders/job_abc123", "temporary": False, "done": 3, "total": 3,
+           "files": ["/shots/renders/job_abc123/frames/0001.png", "/shots/renders/job_abc123/frames/0002.png",
+                     "/shots/renders/job_abc123/video.mp4"], "opened": "/shots/renders/job_abc123/video.mp4",
+           "job": DONE}
 
 
-def test_server_submit_hands_back_the_upload_handle_when_out_of_time():
-    from blender_mcp import renderboy
-    send = FakeAddon({"renderboy_submit": {"submission": "rbsub_1", "state": "uploading"},
-                      "renderboy_check": {"submission": "rbsub_1", "state": "uploading", "bytes_sent": 5}})
-    sleep, clock = _no_sleep()
-    reply = asyncio.run(renderboy.submit(send, None, None, None, wait_seconds=5, sleep=sleep, clock=clock))
-    assert reply["submission"] == "rbsub_1" and "job" not in reply
+def test_render_cloud_starts_waits_and_downloads_the_finished_render(cloud):
+    send = cloud.use({"renderboy_submit": {"submission": "rbsub_1", "state": "preparing"},
+                      "renderboy_check": [{"submission": "rbsub_1", "state": "uploading", "bytes_sent": 5, "size": 10},
+                                          {"job": JOB}, {"job": {**JOB, "state": "rendering"}}, {"job": DONE}],
+                      "renderboy_fetch": [{"state": "downloading", "done": 1, "total": 3}, FETCHED]})
+    reply = cloud.call(frames="1-2", gpus=1, max_spend_usd=0.5)
+    assert reply == {"state": "done", "job": "job_abc123", "frames": "2 of 2", "cost_usd": 0.12,
+                     "page_url": JOB["page_url"], "folder": FETCHED["folder"], "files": 3,
+                     "opened_in_blender": FETCHED["opened"]}
+    [submitted] = send.sent("renderboy_submit")
+    assert {k: submitted[k] for k in ("frames", "gpus", "max_spend_usd")} == {"frames": "1-2", "gpus": 1,
+                                                                              "max_spend_usd": 0.5}
+    assert re.fullmatch(r"mcp-[0-9a-f]{32}", submitted["idempotency_key"])
+    assert cloud.pending() == []
 
 
-def test_server_follow_answers_on_a_state_change():
-    from blender_mcp import renderboy
-    send = FakeAddon({"renderboy_check": [{"job": None}, {"job": {"state": "queued"}}, {"job": {"state": "queued"}},
-                                          {"job": {"state": "rendering"}}, {"job": {"state": "done"}}]})
-    sleep, clock = _no_sleep()
-    assert asyncio.run(renderboy.follow(send, "job_abc123", 30, sleep=sleep, clock=clock))["job"]["state"] == \
-        "rendering"
+def test_render_cloud_hands_back_a_handle_and_a_repeat_resumes_instead_of_paying_again(cloud):
+    checks = [{"submission": "rbsub_1", "state": "uploading", "bytes_sent": 5, "size": 10}]
+    send = cloud.use({"renderboy_submit": {"submission": "rbsub_1", "state": "preparing"},
+                      "renderboy_check": lambda _p: checks[0], "renderboy_fetch": FETCHED}, poll=100)
+    first = cloud.call(frames="1-2")
+    assert first["state"] == "unfinished" and first["job"] == "rbsub_1" and "50%" in first["status"]
+    assert 'render_cloud(job="rbsub_1")' in first["next"]
+    # The same request again, now that RenderBoy has the job: resumed, not bought twice.
+    checks[0] = {"job": {**JOB, "state": "rendering", "frames_done": 1}}
+    again = cloud.call(frames="1-2")
+    assert again["job"] == "job_abc123" and again["page_url"] == JOB["page_url"] and "resumed" in again["note"]
+    assert len(send.sent("renderboy_submit")) == 1
+    assert [e["handle"] for e in cloud.pending()] == ["job_abc123"]
+    # job= only waits, and once it ends the files come down.
+    checks[0] = {"job": DONE}
+    cloud.use({"renderboy_check": lambda _p: checks[0], "renderboy_fetch": FETCHED})
+    done = cloud.call(job="job_abc123")
+    assert done["state"] == "done" and done["files"] == 3 and cloud.pending() == []
+    # Once it has ended, the same request is a new render.
+    send = cloud.use({"renderboy_submit": {"submission": "rbsub_2"}, "renderboy_check": {"job": DONE},
+                      "renderboy_fetch": FETCHED})
+    cloud.call(frames="1-2")
+    assert len(send.sent("renderboy_submit")) == 1
 
 
-def test_tools_pass_renderboy_errors_through_unchanged(monkeypatch):
-    from blender_mcp import server
+def test_a_repeat_after_blender_lost_the_upload_starts_it_again_under_the_same_key(cloud):
+    lost = {"error": {"code": "NOT_FOUND", "message": "This Blender session has no such render.", "fix": "x"}}
+    send = cloud.use({"renderboy_submit": {"submission": "rbsub_1"},
+                      "renderboy_check": {"submission": "rbsub_1", "state": "preparing"}}, poll=100)
+    cloud.call(gpus=2)
+    # Blender restarted: it no longer knows rbsub_1.
+    send = cloud.use({"renderboy_submit": {"submission": "rbsub_2"},
+                      "renderboy_check": lambda p: lost if p["job_id"] == "rbsub_1" else {"job": DONE},
+                      "renderboy_fetch": FETCHED})
+    error = cloud.call(job="rbsub_1")["error"]
+    assert error["code"] == "NOT_FOUND" and "same frames" in error["fix"] and not send.sent("renderboy_submit")
+    first_key = cloud.pending()[0]["idempotency_key"]
+    assert cloud.call(gpus=2)["state"] == "done"
+    assert [p["idempotency_key"] for p in send.sent("renderboy_submit")] == [first_key]
+
+
+def test_render_cloud_passes_renderboy_errors_through_unchanged(cloud):
     error = {"code": "TOO_MANY_GPUS", "message": "This account may use 8 GPUs at once.",
              "fix": "Ask for max_gpus GPUs or fewer (the error's max_gpus).", "max_gpus": 8}
-    send = FakeAddon({"renderboy_submit": {"error": error}, "renderboy_check": {"error": error},
-                      "renderboy_fetch": {"state": "failed", "error": error}})
-    monkeypatch.setattr(server, "_renderboy_send", send)
-
-    class Ctx:
-        async def report_progress(self, *_a):
-            pass
-
-    for reply in (asyncio.run(server.render_on_renderboy(Ctx(), gpus=20)),
-                  asyncio.run(server.check_render(Ctx(), "job_abc123")),
-                  asyncio.run(server.get_render_result(Ctx(), "job_abc123"))):
-        assert json.loads(reply) == {"error": error}
+    cloud.use({"renderboy_submit": {"error": error}})
+    assert cloud.call(gpus=20) == {"error": error}
+    cloud.use({"renderboy_submit": {"submission": "rbsub_1"},
+               "renderboy_check": {"submission": "rbsub_1", "state": "failed", "error": error}})
+    assert cloud.call(gpus=20) == {"error": error} and cloud.pending() == []
+    cloud.use({"renderboy_check": {"job": DONE}, "renderboy_fetch": {"state": "failed", "error": error}})
+    assert cloud.call(job="job_abc123") == {"error": error}
 
 
 def test_a_switched_off_addon_says_how_to_turn_it_on(monkeypatch):
@@ -657,17 +716,15 @@ def test_a_switched_off_addon_says_how_to_turn_it_on(monkeypatch):
 
     monkeypatch.setattr(server, "get_blender_connection", lambda: Conn())
     monkeypatch.setattr(server, "_addon_protocol", lambda: 20)
-
-    class Ctx:
-        async def report_progress(self, *_a):
-            pass
-
-    error = json.loads(asyncio.run(server.render_on_renderboy(Ctx())))["error"]
+    monkeypatch.setattr(server, "_pending_renders", lambda: __import__("blender_mcp").renderboy.Pending(None))
+    error = json.loads(asyncio.run(server.render_cloud(Ctx())))["error"]
     assert error["code"] == "NOT_ENABLED" and "Render on RenderBoy" in error["fix"]
 
 
-def test_render_tool_says_it_is_paid_a_new_job_and_to_ask_first():
+def test_render_cloud_says_it_is_paid_to_ask_first_and_that_previews_are_local():
     from blender_mcp import server
-    doc = " ".join(server.render_on_renderboy.__doc__.split())
-    assert "PAID" in doc and "Every call starts a new job" in doc and "ask the user first" in doc
-    assert "never starts a job" in server.check_render.__doc__
+    doc = " ".join(server.render_cloud.__doc__.split())
+    assert "paid" in doc and "ask them first" in doc and "look(" in doc
+    assert "Without job, it starts a new paid render" in doc and "render_cloud(job=...)" in doc
+    for retired in ("render_on_renderboy", "check_render", "get_render_result"):
+        assert not hasattr(server, retired)

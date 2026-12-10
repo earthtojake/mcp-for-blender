@@ -657,7 +657,7 @@ Once the config file has been set on Claude, and the addon is running on Blender
 
 ### Capabilities
 
-The AI writes Blender Python itself for modelling, layout, materials, animation, rigging and retopology. The MCP adds what Python can't do on its own, as fifteen tools:
+The AI writes Blender Python itself for modelling, layout, materials, animation, rigging and retopology. The MCP adds what Python can't do on its own, as thirteen tools:
 
 | Tool | What it's for |
 |---|---|
@@ -668,7 +668,7 @@ The AI writes Blender Python itself for modelling, layout, materials, animation,
 | `generate_gaussian_world` | Generate a whole explorable environment with World Labs and import it as Gaussian splats (Blender 5.3+) |
 | `generate_image` | Generate an image with Nano Banana from a prompt and images, or finish the shot through the scene camera into a realistic still; saved as a PNG |
 | `generate_video` | Turn the animation seen through the scene camera into a realistic video with MiniMax H3 Max; saved as an MP4 |
-| `render_on_renderboy` / `check_render` / `get_render_result` | Render the scene with Cycles on [RenderBoy](https://renderboy.dev)'s cloud GPUs, paid from your RenderBoy credit, then download the frames next to the .blend |
+| `render_cloud` | The final render: the scene with Cycles on cloud GPUs through [RenderBoy](https://renderboy.dev), paid from your RenderBoy credit, with the frames downloaded next to the .blend |
 | `search_assets` / `import_asset` | [Poly Haven](https://polyhaven.com/) HDRIs, textures and models, [Sketchfab](https://sketchfab.com/) models, [Poly Pizza](https://poly.pizza/) low-poly models |
 | `get_addon_status` | Blender version, addon version, and which libraries, generators and renderers are switched on |
 | `disable_telemetry`, `record_trajectory_feedback` | Data collection controls |
@@ -748,15 +748,17 @@ and paste the key.
 RenderBoy credit. Tick **Render on RenderBoy** under **Cloud Rendering** in the sidebar and click
 **Connect with RenderBoy**: your browser opens with a code to approve, and Blender is connected within a few
 seconds, with no key to copy. The sidebar shows the account and its credit, **Add credit**, **Disconnect**, and the
-renders in progress with a link to each job's page. Optionally set the **GPUs** and a **Max spend** per render
+renders in progress, each with its job page and a **Cancel**. Optionally set the **GPUs** and a **Max spend** per render
 there; the AI uses them unless you ask for something else.
 
-Ask for a render ("render frames 1-120 on RenderBoy with 4 GPUs, at most $5") and the AI asks you to confirm,
-since every render is a paid job. The addon saves a copy of the scene, then packs its files, bakes its
-simulations and removes the addon's API keys from that copy in a background Blender, and uploads it; your open
-file is not changed. `check_render` follows the job, and `get_render_result` downloads every frame (and the video,
-when the scene's output is a movie) into a `renders/<job id>` folder next to the .blend and opens it in an Image
-Editor. RenderBoy reads files saved by Blender 5.2 or older, and renders Cycles only.
+Ask for the final render ("render frames 1-120 in the cloud with 4 GPUs, at most $5") and the AI asks you to
+confirm, since every render is a paid job; previews stay free and local. `render_cloud` saves a copy of the scene,
+then packs its files, bakes its simulations and removes the addon's API keys from that copy in a background
+Blender, and uploads it; your open file is not changed. It waits for the render, and when it ends downloads every
+frame (and the video, when the scene's output is a movie) into a `renders/<job id>` folder next to the .blend and
+opens it in an Image Editor. A long render returns a handle the AI passes back to keep waiting, and asking again
+for the same render resumes it rather than paying twice. RenderBoy reads files saved by Blender 5.2 or older, and
+renders Cycles only.
 
 The token is kept in the add-on preferences only, never in a .blend. For headless setups, set
 `BLENDERMCP_RENDERBOY_TOKEN` to a token made on RenderBoy's Settings page.
