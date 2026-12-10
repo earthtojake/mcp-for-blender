@@ -29,8 +29,8 @@ RENDERBOY_PROTOCOL = 20
 # Renders not seen to end are dropped from the pending file after this.
 PENDING_MAX_AGE_S = 24 * 3600
 
-UNAVAILABLE = ("Cloud rendering is switched off. Ask the user to tick Render on RenderBoy in the MCP for Blender "
-               "sidebar in Blender (press N in the 3D Viewport) and click Connect with RenderBoy.")
+UNAVAILABLE = ("Cloud rendering is switched off. Ask the user to tick RenderBoy under Cloud Rendering in the MCP "
+               "for Blender sidebar in Blender (press N in the 3D Viewport) and click Connect RenderBoy.")
 
 Send = Callable[[str, dict], Any]
 Progress = Callable[[float, float], Awaitable[None]]

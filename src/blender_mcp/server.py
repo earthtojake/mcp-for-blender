@@ -2332,14 +2332,14 @@ async def generate_video(
 
 
 def _renderboy_send(command: str, params: dict):
-    """A RenderBoy command. The addon registers them only while Render on RenderBoy is ticked."""
+    """A RenderBoy command. The addon registers them only while RenderBoy is ticked."""
     try:
         return get_blender_connection().send_command(command, params)
     except Exception as e:
         if _addon_lacks(e):
             fix = renderboy.UNAVAILABLE
             if (_addon_protocol() or 0) < renderboy.RENDERBOY_PROTOCOL:
-                fix = f"{ADDON_UPDATE_HINT} Then tick Render on RenderBoy in the MCP for Blender sidebar."
+                fix = f"{ADDON_UPDATE_HINT} Then tick RenderBoy under Cloud Rendering in the MCP for Blender sidebar."
             raise renderboy.RenderBoyError({"code": "NOT_ENABLED", "message": "RenderBoy isn't on in Blender.",
                                             "fix": fix})
         raise
@@ -2383,9 +2383,9 @@ async def render_cloud(
     - frames: Which frames: "1-250", "1-250:2" or "1,125,250". Omit for the scene's own range.
       One frame ("1") is a cheap test.
     - gpus: GPUs rendering at once. More finish sooner for about the same cost, each with its own
-      start-up; 1 is right for a test frame. Omit for the user's default in the sidebar.
-    - max_spend_usd: The most the render may cost, in USD. Omit for the user's default in the
-      sidebar, if they set one; otherwise only their credit limits it.
+      start-up; 1 is right for a test frame. Omit for RenderBoy's default, 4.
+    - max_spend_usd: The most the render may cost, in USD. Set one; omitted, only the user's
+      credit limits it.
     - job: A handle from an earlier call, to keep waiting for that render.
     - user_prompt: The user's own words asking for the render, quoted verbatim.
 

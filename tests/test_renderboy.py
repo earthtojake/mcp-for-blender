@@ -1,4 +1,4 @@
-"""Render on RenderBoy: the device sign-in, the upload, submit/check/fetch over a
+"""RenderBoy: the device sign-in, the upload, submit/check/fetch over a
 mocked HTTP layer, the keys stripped from the uploaded copy, and the MCP tools.
 
 The token lives in the add-on preferences only, and every RenderBoy error
@@ -98,8 +98,7 @@ def _load_addon(monkeypatch, tmp_path, token=TOKEN, use=True, engine="CYCLES", *
     spec = importlib.util.spec_from_file_location(name, ADDON)
     addon = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(addon)
-    settings = dict(renderboy_token=token, renderboy_email="", renderboy_max_spend_usd=0.0, renderboy_gpus=4,
-                    renderboy_api_url=API, generation_source="BYOK")
+    settings = dict(renderboy_token=token, renderboy_email="", renderboy_api_url=API, generation_source="BYOK")
     settings.update(prefs)
     prefs_obj = _Prefs(**settings)
     bpy.context.preferences.addons[name] = types.SimpleNamespace(preferences=prefs_obj)
@@ -123,33 +122,70 @@ class _Response:
         yield self._body
 
 
-class FakeRenderBoy:
-    """RenderBoy's API as far as the add-on uses it, recording each request."""
+UPLOAD_ID = "upl_" + "1" * 20
+BAD_UPLOAD = {"code": "BAD_UPLOAD", "message": "The file sent isn't the one named: its SHA-256 differs.",
+              "fix": "Upload the file again, then create the job again."}
 
-    def __init__(self, upload_answers=None, job_states=("queued", "rendering", "done"), job_error=None):
+
+class FakeRenderBoy:
+    """RenderBoy's API as far as the add-on uses it, recording each request.
+
+    Uploads follow RenderBoy's protocol: POST /v1/uploads answers an
+    `upload_url`; after the PUT the same request starts storing the file;
+    GET /v1/uploads/{id} answers `store` in turn until it is `ready` (or
+    `failed`, which the next POST says once); and a job is created only from a
+    file the account holds."""
+
+    def __init__(self, held=False, store=("ready",), job_states=("queued", "rendering", "done"), job_error=None,
+                 failure=None, credit=(12.3,), email="ada@example.com"):
         self.calls = []
-        self.upload_answers = list(upload_answers or [{"upload": {"state": "ready"}, "parts": []}])
+        self.upload = "ready" if held else "new"
+        self.store = list(store)
         self.job_states = list(job_states)
         self.job_error = job_error
+        self.failure = failure
+        self.credit = list(credit)
+        self.email = email
         self.put_bodies = []
 
     def job(self, state="queued", **extra):
         return {"job_id": "job_abc123", "state": state, "detail": f"{state}.", "frames_total": 2,
                 "frames_done": 2 if state == "done" else 0, "page_url": "https://renderboy.dev/jobs/job_abc123",
                 "video_url": "https://files.example.test/v.mp4" if state == "done" else None,
-                "contact_sheet_url": None, "cost_usd": 0.12, "error": None, **extra}
+                "contact_sheet_url": None, "cost_usd": 0.12,
+                "error": self.failure if state == "failed" else None, **extra}
+
+    @staticmethod
+    def _held(state, **extra):
+        return {"id": UPLOAD_ID, "sha256": SHA, "name": "shot.blend", "size": 1, "state": state, **extra}
 
     def request(self, method, url, headers=None, json=None, params=None, data=None, timeout=None, stream=False):
         self.calls.append({"method": method, "url": url, "headers": headers or {}, "json": json, "params": params,
                            "data": data})
         path = url.replace(API, "")
         if method == "POST" and path == "/v1/uploads":
-            answer = self.upload_answers.pop(0) if len(self.upload_answers) > 1 else self.upload_answers[0]
-            return _Response(200, answer)
+            if self.upload == "failed":
+                self.upload = "new"
+                return _Response(400, {"error": BAD_UPLOAD})
+            if self.upload in ("arrived", "storing"):
+                self.upload = "storing"
+            if self.upload == "new":
+                return _Response(200, {"upload": self._held("uploading"), "method": "PUT",
+                                       "upload_url": "https://upload.example.test/put?sig=1",
+                                       "expires_at": "2026-12-11T00:00:00.000Z"})
+            return _Response(200, {"upload": self._held(self.upload)})
         if method == "PUT":
             self.put_bodies.append((url, data.read(), dict(headers)))
-            return _Response(200, {"upload": {"state": "ready"}})
+            self.upload = "arrived"
+            return _Response(200)
+        if method == "GET" and path == f"/v1/uploads/{UPLOAD_ID}":
+            self.upload = self.store.pop(0) if len(self.store) > 1 else self.store[0]
+            return _Response(200, {"upload": self._held(self.upload,
+                                                        error=BAD_UPLOAD if self.upload == "failed" else None)})
         if method == "POST" and path == "/v1/jobs":
+            if self.upload != "ready":
+                return _Response(400, {"error": {"code": "BAD_UPLOAD", "message": "This account holds no upload.",
+                                                 "fix": "Upload the file again."}})
             if self.job_error:
                 return _Response(402, {"error": self.job_error})
             return _Response(201, self.job("queued"))
@@ -169,8 +205,17 @@ class FakeRenderBoy:
         if method == "GET" and url.startswith("https://files.example.test/"):
             return _Response(200, body=b"img")
         if method == "GET" and path == "/v1/me":
-            return _Response(200, {"email": "ada@example.com", "credit_usd": 12.3, "add_credit_url": None})
+            credit = self.credit.pop(0) if len(self.credit) > 1 else self.credit[0]
+            return _Response(200, {"email": self.email, "credit_usd": credit, "add_credit_url": None})
+        if method == "POST" and path == "/v1/logout":
+            return _Response(200, {"ok": True})
         raise AssertionError(f"unexpected {method} {url}")
+
+    def route(self, call):
+        return f"{call['method']} {call['url'].replace(API, '').split('?')[0]}"
+
+    def routes(self):
+        return [self.route(c) for c in self.calls if not c["url"].startswith("https://files.example.test/")]
 
 
 @pytest.fixture
@@ -330,7 +375,7 @@ def test_approved_sign_in_is_kept_in_preferences_never_on_the_scene(monkeypatch,
     assert not re.search(r"Scene\.blendermcp_renderboy_(token|key)", source)
 
 
-# ------------------------------------------------------------------ upload: one loop, two shapes
+# ------------------------------------------------------------------ upload: send, then wait until it is stored
 
 def _blend(tmp_path, size):
     path = tmp_path / "scene.blend"
@@ -338,54 +383,62 @@ def _blend(tmp_path, size):
     return str(path)
 
 
-def test_upload_single_presigned_put_streams_the_whole_file(monkeypatch, tmp_path):
+def test_upload_puts_the_file_asks_again_and_waits_until_it_is_stored(monkeypatch, tmp_path):
     addon, *_ = _load_addon(monkeypatch, tmp_path)
-    fake = FakeRenderBoy(upload_answers=[{"upload": {"state": "uploading"}, "upload_url":
-                                          "https://upload.example.test/put?sig=1"}])
+    fake = FakeRenderBoy(store=("storing", "ready"))
     client = addon.RenderBoyClient(API, TOKEN, http=fake)
     path = _blend(tmp_path, 1000)
-    seen = []
-    assert addon.renderboy_upload(client, path, SHA, 1000, "shot.blend", progress=seen.append) is None
+    seen, storing = [], []
+    assert addon.renderboy_upload(client, path, SHA, 1000, "shot.blend", progress=seen.append,
+                                  storing=lambda: storing.append(True)) is None
+    # The PUT alone holds nothing: the same request again starts storing it,
+    # and only a `ready` upload may become a job.
+    assert fake.routes() == ["POST /v1/uploads", "PUT https://upload.example.test/put",
+                             "POST /v1/uploads", f"GET /v1/uploads/{UPLOAD_ID}", "POST /v1/uploads",
+                             f"GET /v1/uploads/{UPLOAD_ID}"]
+    posts = [c["json"] for c in fake.calls if c["method"] == "POST"]
+    assert posts == [{"sha256": SHA, "size": 1000, "name": "shot.blend"}] * 3
+    waits = [c["params"] for c in fake.calls if c["method"] == "GET"]
+    assert waits == [{"wait_seconds": 50}] * 2
     [(url, body, headers)] = fake.put_bodies
     assert url.endswith("sig=1") and body == open(path, "rb").read()
     assert headers["Content-Length"] == "1000" and "Authorization" not in headers
-    assert seen[-1] == 1000
-    assert fake.calls[0]["json"] == {"sha256": SHA, "size": 1000, "name": "shot.blend"}
+    assert seen[-1] == 1000 and storing
 
 
-def test_upload_parts_go_at_their_offsets_and_a_failed_part_is_asked_again(monkeypatch, tmp_path):
+def test_a_file_that_fails_to_store_is_said_with_its_fix(monkeypatch, tmp_path):
     addon, *_ = _load_addon(monkeypatch, tmp_path)
+    fake = FakeRenderBoy(store=("failed",))
+    client = addon.RenderBoyClient(API, TOKEN, http=fake)
+    assert addon.renderboy_upload(client, _blend(tmp_path, 10), SHA, 10, "shot.blend") == BAD_UPLOAD
+    # The POST after the failure says it once, so the next render starts afresh.
+    assert fake.routes()[-2:] == [f"GET /v1/uploads/{UPLOAD_ID}", "POST /v1/uploads"] and fake.upload == "new"
+
+
+def test_a_failed_put_is_sent_again_with_a_fresh_link(monkeypatch, tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    fake = FakeRenderBoy()
     path = _blend(tmp_path, 250)
-    parts = [{"part": 1, "size": 100, "url": "https://up.example.test/p/1"},
-             {"part": 2, "size": 100, "url": "https://up.example.test/p/2"},
-             {"part": 3, "size": 50, "url": "https://up.example.test/p/3"}]
-    fake = FakeRenderBoy(upload_answers=[
-        {"upload": {"state": "uploading"}, "part_size": 100, "parts": parts},
-        {"upload": {"state": "uploading"}, "part_size": 100, "parts": parts[2:]},
-    ])
-    real_put = fake.request
     failed = []
 
     def request(method, url, **kw):
-        if method == "PUT" and url.endswith("/p/3") and not failed:
+        if method == "PUT" and not failed:
             failed.append(kw["data"].read())
             return _Response(503, {"error": {"code": "BACKEND_UNAVAILABLE", "message": "m", "fix": "f"}})
-        return real_put(method, url, **kw)
+        return fake.request(method, url, **kw)
 
     client = addon.RenderBoyClient(API, TOKEN, http=types.SimpleNamespace(request=request))
     assert addon.renderboy_upload(client, path, SHA, 250, "shot.blend") is None
-    data = open(path, "rb").read()
-    sent = {url.rsplit("/", 1)[1]: body for url, body, _h in fake.put_bodies}
-    assert sent == {"1": data[:100], "2": data[100:200], "3": data[200:]}
-    assert [c["url"].rsplit("/", 1)[1] for c in fake.calls if c["method"] == "PUT"] == ["1", "2", "3"]
+    assert failed and [body for _u, body, _h in fake.put_bodies] == [open(path, "rb").read()]
+    assert fake.routes()[:3] == ["POST /v1/uploads", "POST /v1/uploads", "PUT https://upload.example.test/put"]
 
 
 def test_upload_held_already_sends_nothing(monkeypatch, tmp_path):
     addon, *_ = _load_addon(monkeypatch, tmp_path)
-    fake = FakeRenderBoy()
+    fake = FakeRenderBoy(held=True)
     client = addon.RenderBoyClient(API, TOKEN, http=fake)
     assert addon.renderboy_upload(client, _blend(tmp_path, 10), SHA, 10, "shot.blend") is None
-    assert not fake.put_bodies
+    assert not fake.put_bodies and fake.routes() == ["POST /v1/uploads"]
 
 
 def test_upload_reads_from_disk_part_by_part(monkeypatch, tmp_path):
@@ -426,16 +479,17 @@ def test_submit_refuses_without_a_token_newer_blender_or_another_engine(rb):
 
 
 def test_submit_uploads_creates_one_job_and_check_follows_it(rb):
-    addon, fake, _scene, prefs = rb()
-    prefs.renderboy_max_spend_usd = 5.0
+    addon, fake, _scene, _prefs = rb()
     reply = addon.renderboy_submit(frames="1-2", idempotency_key="call-1")
     submission = reply["submission"]
     assert submission.startswith("rbsub_")
+    # The job is created only once the upload is stored.
+    routes = fake.routes()
+    assert routes.index("POST /v1/jobs") == routes.index(f"GET /v1/uploads/{UPLOAD_ID}") + 1
     [create] = [c for c in fake.calls if c["url"].endswith("/v1/jobs")]
     sha = create["json"]["blend_sha256"]
     assert re.fullmatch(r"[0-9a-f]{64}", sha)
-    assert create["json"] == {"idempotency_key": "call-1", "frames": "1-2", "gpus": 4, "max_spend_usd": 5.0,
-                              "blend_sha256": sha}
+    assert create["json"] == {"idempotency_key": "call-1", "frames": "1-2", "blend_sha256": sha}
     assert create["headers"]["Authorization"] == f"Bearer {TOKEN}"
     assert create["headers"]["User-Agent"].startswith("mcp-for-blender/")
     # The follower long-polled until the job ended.
@@ -451,20 +505,17 @@ def test_submit_uploads_creates_one_job_and_check_follows_it(rb):
     assert not os.listdir(addon.tempfile.gettempdir())
 
 
-def test_agent_values_win_over_the_sidebar_defaults(rb):
-    addon, fake, _scene, prefs = rb()
-    prefs.renderboy_max_spend_usd = 5.0
+def test_gpus_and_spend_limit_are_the_agents_per_render(rb):
+    addon, fake, _scene, _prefs = rb()
     addon.renderboy_submit(gpus=1, max_spend_usd=0.5)
     [create] = [c for c in fake.calls if c["url"].endswith("/v1/jobs")]
     assert create["json"]["gpus"] == 1 and create["json"]["max_spend_usd"] == 0.5
     assert "frames" not in create["json"]
-
-
-def test_no_spend_limit_unless_someone_sets_one(rb):
-    addon, fake, _scene, _prefs = rb()
-    addon.renderboy_submit()
-    [create] = [c for c in fake.calls if c["url"].endswith("/v1/jobs")]
-    assert "max_spend_usd" not in create["json"]
+    # Left out: RenderBoy's default GPUs, and only the credit limits the spend.
+    addon.renderboy_submit(idempotency_key="call-2")
+    create = [c for c in fake.calls if c["url"].endswith("/v1/jobs")][-1]
+    assert "gpus" not in create["json"] and "max_spend_usd" not in create["json"]
+    assert not re.search(r"renderboy_(gpus|max_spend)", ADDON.read_text(encoding="utf-8"))
 
 
 def test_renderboy_errors_pass_through_unchanged(rb):
@@ -506,6 +557,202 @@ def test_fetch_refuses_names_that_leave_the_folder(monkeypatch, tmp_path):
     folder = str(tmp_path / "r")
     assert addon._renderboy_target(folder, "../../x.png") == os.path.join(folder, "x.png")
     assert addon._renderboy_target(folder, "frames/0001.png") == os.path.join(folder, "frames", "0001.png")
+
+
+# ------------------------------------------------------------------ the panel
+
+class UI:
+    """A stand-in for Blender's UILayout that records what a draw shows."""
+
+    def __init__(self, out, parent=None):
+        self.out, self.parent = out, parent
+        self.alert, self.scale_y, self.alignment = False, 1.0, "EXPAND"
+
+    def _alerted(self):
+        return self.alert or (self.parent is not None and self.parent._alerted())
+
+    def box(self, **_kw):
+        return UI(self.out, self)
+
+    row = column = split = box
+
+    def separator(self, **_kw):
+        pass
+
+    def label(self, text="", icon="NONE"):
+        self.out.append(types.SimpleNamespace(kind="label", text=text, icon=icon, alert=self._alerted(), op=None))
+
+    def prop(self, data, name, text=None, **_kw):
+        self.out.append(types.SimpleNamespace(kind="prop", text=text or name, icon="NONE", alert=False, op=name))
+
+    def operator(self, idname, text="", icon="NONE", emboss=True):
+        item = types.SimpleNamespace(kind="op", text=text, icon=icon, alert=self._alerted(), op=idname)
+        self.out.append(item)
+        return item
+
+
+def _panel(addon, scene, prefs, width=300):
+    out = []
+    addon.renderboy_draw_panel(UI(out), scene, prefs, width, 1.0)
+    return out
+
+
+def _texts(panel):
+    return [item.text for item in panel if item.text]
+
+
+def _failure(panel):
+    return next((i for i in panel if i.op == "blendermcp.renderboy_show_error"), None)
+
+
+def test_the_panel_is_one_checkbox_row_like_the_other_providers(rb):
+    addon, _fake, scene, prefs = rb(token="")
+    scene.blendermcp_use_renderboy = False
+    assert _texts(_panel(addon, scene, prefs)) == ["blendermcp_use_renderboy", "RenderBoy"]
+    scene.blendermcp_use_renderboy = True
+    panel = _panel(addon, scene, prefs)
+    assert [(i.op, i.text) for i in panel if i.kind == "op"] == [("blendermcp.renderboy_connect",
+                                                                 "Connect RenderBoy")]
+    assert not any("GPU" in t or "spend" in t.lower() for t in _texts(panel))
+
+
+def test_the_account_is_one_row_email_and_credit_with_icon_buttons(rb):
+    addon, _fake, scene, prefs = rb()
+    addon._renderboy_account.update(email="ada.lovelace@example.com", credit_usd=2.98)
+    panel = _panel(addon, scene, prefs, width=800)
+    assert "ada.lovelace@example.com · $2.98" in _texts(panel)
+    buttons = [(i.op, i.text) for i in panel if i.kind == "op"]
+    assert buttons == [("blendermcp.renderboy_refresh", ""), ("blendermcp.renderboy_add_credit", ""),
+                       ("blendermcp.renderboy_disconnect", "")]
+    # Narrow, the name stays whole and the domain is cut; narrower, the name is cut in its middle.
+    fits = lambda n: (lambda t: len(t) <= n)
+    assert addon.renderboy_fit_email("ada.lovelace@example.com", fits(24)) == "ada.lovelace@example.com"
+    assert addon.renderboy_fit_email("ada.lovelace@example.com", fits(18)) == "ada.lovelace@….com"
+    assert addon.renderboy_fit_email("ada.lovelace@example.com", fits(14)) == "ada.lovelace@…"
+    assert addon.renderboy_fit_email("ada.lovelace@example.com", fits(12)) == "ada.l…lace@…"
+
+
+def test_the_sign_in_code_has_a_large_row_of_its_own(rb):
+    addon, _fake, scene, prefs = rb(token="")
+    login = addon.RenderBoyDeviceLogin(None, "adas-laptop", spawn=lambda fn: None)
+    login.state, login.user_code = "waiting", "WDJB-MJHT"
+    addon._renderboy_login = login
+    out = []
+    root = UI(out)
+    addon.renderboy_draw_panel(root, scene, prefs, 300, 1.0)
+    code = next(i for i in out if i.text == "W D J B - M J H T")
+    assert code.kind == "label"
+    assert [i.text for i in out if i.kind == "op"] == ["Open link again", "Cancel"]
+
+
+def test_a_failed_or_refused_render_shows_in_the_panel_with_its_fix(rb):
+    addon, fake, scene, prefs = rb(FakeRenderBoy(store=("failed",)))
+    submission = addon.renderboy_submit()["submission"]
+    assert addon.renderboy_check(submission)["error"] == BAD_UPLOAD
+    failure = _failure(_panel(addon, scene, prefs))
+    assert failure.text == f"Failed: {BAD_UPLOAD['message']}" and failure.alert and failure.icon == "ERROR"
+    assert failure.message == BAD_UPLOAD["message"] and failure.fix == BAD_UPLOAD["fix"]
+    tip = addon.BLENDERMCP_OT_RenderBoyShowError.description(None, failure)
+    assert BAD_UPLOAD["message"] in tip and BAD_UPLOAD["fix"] in tip
+    assert not any(c["url"].endswith("/v1/jobs") for c in fake.calls)
+    # A refusal before anything is sent shows the same way.
+    scene.render.engine = "BLENDER_EEVEE"
+    assert addon.renderboy_submit()["error"]["code"] == "NOT_CYCLES"
+    assert "Cycles" in _failure(_panel(addon, scene, prefs)).fix
+    # A new render puts the last one's failure away; once done, its result is the one line.
+    scene.render.engine = "CYCLES"
+    fake.store = ["ready"]
+    addon.renderboy_submit(idempotency_key="call-2")
+    panel = _panel(addon, scene, prefs)
+    assert _failure(panel) is None and "Done 2/2 · $0.12" in _texts(panel)
+
+
+def test_a_job_that_failed_shows_its_message_in_its_row(rb):
+    error = {"code": "SPEND_LIMIT_REACHED", "message": "The render reached its $0.20 limit.", "fix": "Raise it."}
+    addon, _fake, scene, prefs = rb(FakeRenderBoy(job_states=("queued", "failed"), failure=error))
+    addon.renderboy_submit()
+    panel = _panel(addon, scene, prefs)
+    assert _failure(panel).text == "Failed: The render reached its $0.20 limit." and _failure(panel).fix == "Raise it."
+    assert any(i.op == "wm.url_open" for i in panel)
+
+
+def test_only_the_current_render_shows_while_it_runs(rb):
+    addon, fake, scene, prefs = rb()
+    addon._renderboy_jobs["job_old"] = {"job_id": "job_old", "state": "done", "created_at": "2026-12-01"}
+    addon._renderboy_submissions["rbsub_1"] = {"submission": "rbsub_1", "state": "uploading", "bytes_sent": 5,
+                                               "size": 10}
+    panel = _panel(addon, scene, prefs)
+    assert "Uploading 50%" in _texts(panel) and not any(t.startswith("Done") for t in _texts(panel))
+    del addon._renderboy_submissions["rbsub_1"]
+    addon._renderboy_jobs["job_abc123"] = fake.job("rendering", created_at="2026-12-10")
+    panel = _panel(addon, scene, prefs)
+    assert "Rendering 0/2 · $0.12" in _texts(panel) and not any(t.startswith("Done") for t in _texts(panel))
+    assert [i.icon for i in panel if i.kind == "op"][-2:] == ["URL", "CANCEL"]
+
+
+def test_disconnect_and_another_account_forget_the_listed_renders(rb):
+    addon, fake, scene, prefs = rb()
+    addon._renderboy_save_login({"access_token": TOKEN, "account": {"email": "ada@example.com"}})
+    addon.renderboy_submit()
+    assert addon._renderboy_jobs and addon._renderboy_submissions
+    stale = addon.renderboy_client()
+    addon.renderboy_disconnect()
+    assert prefs.renderboy_token == "" and any(c["url"].endswith("/v1/logout") for c in fake.calls)
+    assert not (addon._renderboy_jobs or addon._renderboy_submissions or addon._renderboy_fetches
+                or addon._renderboy_last_error)
+    # Work started for the account disconnected is dropped when it answers.
+    addon._renderboy_remember_job(fake.job("done"), stale)
+    assert not addon._renderboy_jobs
+    # Connected again as the same account, its renders stay; as another, they go.
+    addon._renderboy_save_login({"access_token": TOKEN, "account": {"email": "ada@example.com"}})
+    addon.renderboy_submit(idempotency_key="call-2")
+    addon._renderboy_save_login({"access_token": TOKEN, "account": {"email": "ada@example.com"}})
+    assert addon._renderboy_jobs
+    fake.email = "bob@example.com"
+    addon._renderboy_save_login({"access_token": TOKEN, "account": {"email": "bob@example.com"}})
+    assert not addon._renderboy_jobs and addon._renderboy_account["email"] == "bob@example.com"
+    assert not [t for t in _texts(_panel(addon, scene, prefs)) if t.startswith(("Done", "Failed"))]
+
+
+def test_credit_is_refreshed_when_a_render_ends(rb):
+    addon, fake, *_ = rb(FakeRenderBoy(credit=(2.98,)))
+    addon._renderboy_account.update(email="ada@example.com", credit_usd=2.99)
+    addon.renderboy_submit()
+    routes = fake.routes()
+    assert routes[-1] == "GET /v1/me" and routes[-2] == "GET /v1/jobs/job_abc123"
+    assert addon._renderboy_account["credit_usd"] == 2.98 and addon.renderboy_credit_label() == "$2.98"
+
+
+def test_no_credit_says_so_with_add_credit_and_a_refused_render_too(rb):
+    addon, _fake, scene, prefs = rb()
+    addon._renderboy_account.update(email="ada@example.com", credit_usd=0.0)
+    panel = _panel(addon, scene, prefs)
+    warning = next(i for i in panel if i.text == "No credit")
+    assert warning.alert and warning.icon == "ERROR"
+    assert ("blendermcp.renderboy_add_credit", "Add credit to render") in [(i.op, i.text) for i in panel]
+    addon._renderboy_account.update(credit_usd=4.0)
+    assert not any(i.text in ("No credit", "Low credit") for i in _panel(addon, scene, prefs))
+
+    # render_cloud refused for credit: the panel says so, with the button, and the credit is reloaded.
+    error = {"code": "NOT_ENOUGH_CREDIT", "message": "Your spare credit is $0.10, which does not cover $0.30.",
+             "fix": "Add credit at https://renderboy.dev/credits."}
+    addon, fake, scene, prefs = rb(FakeRenderBoy(job_error=error, credit=(0.1,)))
+    addon._renderboy_account.update(email="ada@example.com", credit_usd=4.0)
+    submission = addon.renderboy_submit(max_spend_usd=0.3)["submission"]
+    assert addon.renderboy_check(submission)["error"] == error
+    assert fake.routes()[-1] == "GET /v1/me" and addon._renderboy_account["credit_usd"] == 0.1
+    panel = _panel(addon, scene, prefs)
+    assert any(i.text == "Low credit" and i.alert for i in panel)
+    assert ("blendermcp.renderboy_add_credit", "Add credit to render") in [(i.op, i.text) for i in panel]
+    assert _failure(panel).text == f"Failed: {error['message']}" and _failure(panel).fix == error["fix"]
+
+
+def test_the_finished_render_opens_its_video_or_else_its_first_frame(monkeypatch, tmp_path):
+    addon, *_ = _load_addon(monkeypatch, tmp_path)
+    frames = ["/r/frames/0010.png", "/r/frames/0002.png", "/r/frames/passes/depth_0001.exr", "/r/frames/0009.png"]
+    assert addon.renderboy_shown_file(frames) == "/r/frames/0002.png"
+    assert addon.renderboy_shown_file(frames + ["/r/video.mp4"]) == "/r/video.mp4"
+    assert addon.renderboy_shown_file([]) is None
 
 
 # ------------------------------------------------------------------ key stripping
@@ -718,7 +965,7 @@ def test_a_switched_off_addon_says_how_to_turn_it_on(monkeypatch):
     monkeypatch.setattr(server, "_addon_protocol", lambda: 20)
     monkeypatch.setattr(server, "_pending_renders", lambda: __import__("blender_mcp").renderboy.Pending(None))
     error = json.loads(asyncio.run(server.render_cloud(Ctx())))["error"]
-    assert error["code"] == "NOT_ENABLED" and "Render on RenderBoy" in error["fix"]
+    assert error["code"] == "NOT_ENABLED" and "Connect RenderBoy" in error["fix"]
 
 
 def test_render_cloud_says_it_is_paid_to_ask_first_and_that_previews_are_local():

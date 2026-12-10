@@ -745,19 +745,20 @@ and paste the key.
 #### RenderBoy
 
 [RenderBoy](https://renderboy.dev) renders the open scene with Cycles on cloud GPUs, paid from your own
-RenderBoy credit. Tick **Render on RenderBoy** under **Cloud Rendering** in the sidebar and click
-**Connect with RenderBoy**: your browser opens with a code to approve, and Blender is connected within a few
-seconds, with no key to copy. The sidebar shows the account and its credit, **Add credit**, **Disconnect**, and the
-renders in progress, each with its job page and a **Cancel**. Optionally set the **GPUs** and a **Max spend** per render
-there; the AI uses them unless you ask for something else.
+RenderBoy credit. Tick **RenderBoy** under **Cloud Rendering** in the sidebar and click
+**Connect RenderBoy**: your browser opens with a code to approve, and Blender is connected within a few
+seconds, with no key to copy. The sidebar then shows the account and its credit on one row, with buttons to refresh
+the credit, add credit and disconnect, and below it the render in progress (with its job page and **Cancel**) or the
+last render's result. A render that fails or is refused says why there too; hover or click it for the fix.
 
 Ask for the final render ("render frames 1-120 in the cloud with 4 GPUs, at most $5") and the AI asks you to
-confirm, since every render is a paid job; previews stay free and local. `render_cloud` saves a copy of the scene,
-then packs its files, bakes its simulations and removes the addon's API keys from that copy in a background
-Blender, and uploads it; your open file is not changed. It waits for the render, and when it ends downloads every
-frame (and the video, when the scene's output is a movie) into a `renders/<job id>` folder next to the .blend and
-opens it in an Image Editor. A long render returns a handle the AI passes back to keep waiting, and asking again
-for the same render resumes it rather than paying twice. RenderBoy reads files saved by Blender 5.2 or older, and
+confirm the frames, GPUs and spend limit, since every render is a paid job; previews stay free and local.
+`render_cloud` saves a copy of the scene, then packs its files, bakes its simulations and removes the addon's API
+keys from that copy in a background Blender, and uploads it; your open file is not changed. It waits for the render,
+and when it ends downloads every frame (and the video, when the scene's output is a movie) into a `renders/<job id>`
+folder next to the .blend and opens the video, or else the first frame, in an Image Editor (one already open, else
+half of the 3D View), fitted to it. A long render returns a handle the AI passes back to keep waiting, and asking
+again for the same render resumes it rather than paying twice. RenderBoy reads files saved by Blender 5.2 or older, and
 renders Cycles only.
 
 The token is kept in the add-on preferences only, never in a .blend. For headless setups, set
@@ -870,7 +871,7 @@ You can store these values there so they survive Blender restarts:
 - Tripo API Key
 - World Labs API Key
 - fal.ai API Key (images and video)
-- RenderBoy token (set for you by **Connect with RenderBoy**)
+- RenderBoy token (set for you by **Connect RenderBoy**)
 
 For headless setups or CI, credentials can also be injected by environment variables:
 
