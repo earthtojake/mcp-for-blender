@@ -601,12 +601,27 @@ def _texts(panel):
     return [item.text for item in panel if item.text]
 
 
+def _names(panel):
+    """Each render row's name: the details button with the row's state icon."""
+    return [i for i in panel if i.op == "blendermcp.renderboy_render_details" and i.icon != "NONE"]
+
+
+def _rows(panel):
+    """Each render row as (name, status): its two texts, left and right."""
+    return [(item.text, panel[panel.index(item) + 1].text) for item in _names(panel)]
+
+
 def _failure(panel):
-    return next((i for i in panel if i.op == "blendermcp.renderboy_render_details" and i.failed), None)
+    """A failed render's reason: the red line under its row."""
+    if not _names(panel):
+        return None
+    after = panel[panel.index(_names(panel)[0]) + 2:]
+    return next((i for i in after if i.kind == "label" and i.alert), None)
 
 
-def _details(item):
-    return item.details.split("\n")
+def _tip(panel):
+    """The first render row's tooltip, as lines."""
+    return _names(panel)[0].details.split("\n")
 
 
 def test_the_panel_is_one_checkbox_row_like_the_other_providers(rb):
@@ -669,23 +684,24 @@ def test_a_failed_or_refused_render_shows_in_the_panel_with_its_fix(rb):
     addon, fake, scene, prefs = rb(FakeRenderBoy(store=("failed",)))
     submission = addon.renderboy_submit()["submission"]
     assert addon.renderboy_check(submission)["error"] == BAD_UPLOAD
-    failure = _failure(_panel(addon, scene, prefs))
-    assert failure.text == f"shot.blend · {BAD_UPLOAD['message']}" and failure.alert and failure.icon == "ERROR"
-    tip = addon.BLENDERMCP_OT_RenderBoyRenderDetails.description(None, failure)
+    panel = _panel(addon, scene, prefs)
+    assert _rows(panel) == [("shot.blend", "Failed")]
+    assert _failure(panel).text == BAD_UPLOAD["message"]
+    tip = addon.BLENDERMCP_OT_RenderBoyRenderDetails.description(None, _names(panel)[0])
     assert tip.split("\n") == ["shot.blend", f"Failed: {BAD_UPLOAD['message']}", f"Fix: {BAD_UPLOAD['fix']}"]
     assert not any(c["url"].endswith("/v1/jobs") for c in fake.calls)
     # A refusal before anything is sent shows the same way.
     scene.render.engine = "BLENDER_EEVEE"
     assert addon.renderboy_submit()["error"]["code"] == "NOT_CYCLES"
-    assert "Cycles" in _details(_failure(_panel(addon, scene, prefs)))[-1]
+    assert "Cycles" in _tip(_panel(addon, scene, prefs))[-1]
     # A new render puts the last one's failure away; once done, its result is the one line.
     scene.render.engine = "CYCLES"
     fake.store = ["ready"]
     addon.renderboy_submit(idempotency_key="call-2")
     panel = _panel(addon, scene, prefs)
-    assert _failure(panel) is None and "shot.blend · 2/2 · $0.12" in _texts(panel)
+    assert _failure(panel) is None and _rows(panel) == [("shot.blend", "Done")]
     # The last result sits above Add credit and Disconnect, which close the box.
-    assert _texts(panel)[-3:] == ["shot.blend · 2/2 · $0.12", "Add credit", "Disconnect"]
+    assert _texts(panel)[-4:] == ["shot.blend", "Done", "Add credit", "Disconnect"]
 
 
 def test_a_job_that_failed_shows_its_message_in_its_row(rb):
@@ -693,8 +709,10 @@ def test_a_job_that_failed_shows_its_message_in_its_row(rb):
     addon, _fake, scene, prefs = rb(FakeRenderBoy(job_states=("queued", "failed"), failure=error))
     addon.renderboy_submit()
     panel = _panel(addon, scene, prefs)
-    assert _failure(panel).text == "shot.blend · The render reached its $0.20 limit."
-    assert _details(_failure(panel))[-2:] == ["Failed: The render reached its $0.20 limit.", "Fix: Raise it."]
+    # Stopped at its spend limit: the row says so, the reason is the line under it.
+    assert _rows(panel) == [("shot.blend", "Spend limit")]
+    assert _failure(panel).text == "The render reached its $0.20 limit."
+    assert _tip(panel)[-2:] == ["Failed: The render reached its $0.20 limit.", "Fix: Raise it."]
     assert any(i.op == "wm.url_open" for i in panel)
 
 
@@ -704,11 +722,11 @@ def test_only_the_current_render_shows_while_it_runs(rb):
     addon._renderboy_submissions["rbsub_1"] = {"submission": "rbsub_1", "state": "uploading", "bytes_sent": 5,
                                                "size": 10, "name": "castle.blend"}
     panel = _panel(addon, scene, prefs)
-    assert "castle.blend · Uploading 50%" in _texts(panel) and not any("Done" in t for t in _texts(panel))
+    assert _rows(panel) == [("castle.blend", "Uploading 50%")]
     del addon._renderboy_submissions["rbsub_1"]
     addon._renderboy_jobs["job_abc123"] = fake.job("rendering", created_at="2026-12-10")
     panel = _panel(addon, scene, prefs)
-    assert "shot.blend · 0/2 · $0.12" in _texts(panel) and not any("Done" in t for t in _texts(panel))
+    assert _rows(panel) == [("shot.blend", "0/2")]
     # The render's own buttons, then Add credit and Disconnect at the bottom of the box.
     assert [i.icon for i in panel if i.kind == "op"][-4:] == ["URL", "CANCEL", "ADD", "UNLINKED"]
 
@@ -766,8 +784,8 @@ def test_no_credit_says_so_with_add_credit_and_a_refused_render_too(rb):
     panel = _panel(addon, scene, prefs)
     assert any(i.text == "$0.10" and i.alert for i in panel)
     assert ("blendermcp.renderboy_add_credit", "Add credit") in [(i.op, i.text) for i in panel]
-    assert _failure(panel).text == f"shot.blend · {error['message']}"
-    assert _details(_failure(panel))[-1] == f"Fix: {error['fix']}"
+    assert _rows(panel) == [("shot.blend", "Failed")] and _failure(panel).text == error["message"]
+    assert _tip(panel)[-1] == f"Fix: {error['fix']}"
 
 
 @pytest.mark.parametrize("usd, text", [
@@ -780,113 +798,135 @@ def test_money_is_written_as_renderboy_writes_it(monkeypatch, tmp_path, usd, tex
     assert addon.renderboy_money(usd) == text
 
 
-def test_a_render_that_has_spent_nothing_shows_no_cost(rb):
+def test_render_rows_show_no_money_only_the_tooltip_does(rb):
     addon, fake, scene, prefs = rb()
     addon._renderboy_jobs["job_abc123"] = fake.job("queued", cost_usd=0.0, frames_total=1, created_at="2026-12-10")
-    assert "shot.blend · Queued" in _texts(_panel(addon, scene, prefs))
+    assert _rows(_panel(addon, scene, prefs)) == [("shot.blend", "Starting")]
     addon._renderboy_jobs["job_abc123"] = fake.job("done", cost_usd=0.0062, frames_total=1, frames_done=1,
                                                  created_at="2026-12-10")
-    assert "shot.blend · 1/1 · $0.01" in _texts(_panel(addon, scene, prefs))
+    panel = _panel(addon, scene, prefs)
+    assert _rows(panel) == [("shot.blend", "Done")] and not any("$" in t for t in _texts(panel)[3:])
+    assert "Cost: $0.01" in _tip(panel)
 
 
-@pytest.mark.parametrize("job, text, icon", [
-    ({"state": "queued", "frames_total": 240, "cost_usd": 0}, "castle.blend · Queued", "TIME"),
-    ({"state": "preparing", "frames_total": 240, "cost_usd": 0.0}, "castle.blend · Preparing", "TIME"),
-    ({"state": "rendering", "frames_total": 240, "frames_done": 12, "cost_usd": 0.312},
-     "castle.blend · 12/240 · $0.31", "RENDER_ANIMATION"),
-    ({"state": "finishing", "frames_total": 240, "frames_done": 240, "cost_usd": 2.3},
-     "castle.blend · 240/240 · $2.30", "RENDER_ANIMATION"),
-    ({"state": "stopping", "frames_total": 240, "frames_done": 30, "cost_usd": 0.4},
-     "castle.blend · Stopping · $0.40", "PAUSE"),
-    ({"state": "done", "frames_total": 240, "frames_done": 240, "cost_usd": 2.35},
-     "castle.blend · 240/240 · $2.35", "CHECKMARK"),
-    ({"state": "cancelled", "frames_total": 240, "frames_done": 30, "cost_usd": 0.31},
-     "castle.blend · 30/240 · $0.31", "CANCEL"),
+@pytest.mark.parametrize("job, status, icon", [
+    ({"state": "queued", "frames_total": 240, "cost_usd": 0}, "Starting", "TIME"),
+    ({"state": "preparing", "frames_total": 240, "cost_usd": 0.0}, "Starting", "TIME"),
+    ({"state": "rendering", "frames_total": 240, "frames_done": 12, "cost_usd": 0.312}, "12/240", "RENDER_ANIMATION"),
+    ({"state": "finishing", "frames_total": 240, "frames_done": 240, "cost_usd": 2.3}, "240/240", "RENDER_ANIMATION"),
+    ({"state": "stopping", "frames_total": 240, "frames_done": 30, "cost_usd": 0.4}, "Stopping", "PAUSE"),
+    ({"state": "done", "frames_total": 240, "frames_done": 240, "cost_usd": 2.35}, "Done", "CHECKMARK"),
+    ({"state": "cancelled", "frames_total": 240, "frames_done": 30, "cost_usd": 0.31}, "Cancelled", "CANCEL"),
     ({"state": "failed", "frames_total": 240, "cost_usd": 0.2,
+      "error": {"code": "OUT_OF_MEMORY", "message": "Frame 3 ran out of GPU memory.", "fix": "Lower it."}},
+     "Failed", "ERROR"),
+    ({"state": "failed", "frames_total": 240, "frames_done": 60, "cost_usd": 0.2,
       "error": {"code": "SPEND_LIMIT_REACHED", "message": "It reached its $0.20 limit.", "fix": "Raise it."}},
-     "castle.blend · It reached its $0.20 limit.", "ERROR"),
+     "Spend limit", "ERROR"),
+    ({"state": "failed", "frames_total": 240, "frames_done": 60, "cost_usd": 0.2,
+      "error": {"code": "OUT_OF_CREDIT", "message": "Your credit ran out.", "fix": "Add credit."}},
+     "No credit", "ERROR"),
 ])
-def test_each_render_row_leads_with_the_file_then_its_progress_and_cost(rb, job, text, icon):
+def test_each_render_row_is_the_file_on_the_left_and_its_status_on_the_right(rb, job, status, icon):
     addon, _fake, scene, prefs = rb()
     addon._renderboy_jobs["job_c"] = {"job_id": "job_c", "blend_name": "castle.blend", "created_at": "2026-12-11",
                                       "page_url": "https://renderboy.dev/jobs/job_c", **job}
-    row = next(i for i in _panel(addon, scene, prefs) if i.op == "blendermcp.renderboy_render_details")
-    assert (row.text, row.icon, row.alert) == (text, icon, job["state"] == "failed")
-    tip = addon.BLENDERMCP_OT_RenderBoyRenderDetails.description(None, row).split("\n")
+    panel = _panel(addon, scene, prefs)
+    name = _names(panel)[0]
+    assert _rows(panel) == [("castle.blend", status)] and name.icon == icon
+    failed = job["state"] == "failed"
+    assert panel[panel.index(name) + 1].alert == failed
+    assert _failure(panel).text == job["error"]["message"] if failed else not _failure(panel)
+    # The tooltip has the rest: the whole name, the state, the frames and the cost.
+    tip = addon.BLENDERMCP_OT_RenderBoyRenderDetails.description(None, name).split("\n")
     assert tip[:3] == ["castle.blend", "Job job_c", f"State: {job['state']}"]
     assert f"Frames: {job.get('frames_done') or 0} of 240 rendered" in tip
     assert any(line.startswith(f"Cost: {addon.renderboy_money(job['cost_usd'])}") for line in tip)
+    assert not any("$" in t for t in _texts(panel)[3:] if t not in (job.get("error") or {}).get("message", ""))
 
 
 def test_a_failure_that_names_the_file_isnt_named_twice(monkeypatch, tmp_path):
     addon, *_ = _load_addon(monkeypatch, tmp_path)
     error = {"code": "NOT_SUPPORTED", "message": "castle.blend uses what the farm doesn't render: v.mp4 (movie).",
              "fix": "Remove it."}
-    name, rest, icon, failed = addon.renderboy_render_line({"blend_name": "castle.blend", "state": "failed",
-                                                            "error": error})
-    assert (name, rest, icon, failed) == ("castle.blend", "uses what the farm doesn't render: v.mp4 (movie).",
-                                          "ERROR", True)
+    line = addon.renderboy_render_line({"blend_name": "castle.blend", "state": "failed", "error": error})
+    assert line == ("castle.blend", "Failed", "Uses what the farm doesn't render: v.mp4 (movie).", "ERROR")
     assert f"Failed: {error['message']}" in addon.renderboy_render_details({"state": "failed", "error": error})
 
 
-@pytest.mark.parametrize("submission, text", [
-    ({"state": "preparing"}, "castle.blend · Preparing"),
-    ({"state": "uploading", "bytes_sent": 45, "size": 100}, "castle.blend · Uploading 45%"),
-    ({"state": "storing", "bytes_sent": 100, "size": 100}, "castle.blend · Storing"),
-    ({"state": "creating"}, "castle.blend · Starting"),
+@pytest.mark.parametrize("submission, status", [
+    ({"state": "preparing"}, "Preparing"),
+    ({"state": "uploading", "bytes_sent": 45, "size": 100}, "Uploading 45%"),
+    ({"state": "storing", "bytes_sent": 100, "size": 100}, "Storing"),
+    ({"state": "creating"}, "Starting"),
 ])
-def test_an_upload_row_names_the_file_being_uploaded(rb, submission, text):
+def test_an_upload_row_names_the_file_being_uploaded(rb, submission, status):
     addon, _fake, scene, prefs = rb()
     addon._renderboy_submissions["rbsub_1"] = {"submission": "rbsub_1", "name": "castle.blend", **submission}
-    row = next(i for i in _panel(addon, scene, prefs) if i.op == "blendermcp.renderboy_render_details")
-    assert (row.text, row.icon) == (text, "EXPORT")
+    panel = _panel(addon, scene, prefs)
+    assert _rows(panel) == [("castle.blend", status)]
+    assert next(i for i in panel if i.op == "blendermcp.renderboy_render_details").icon == "EXPORT"
 
 
-def test_a_narrow_sidebar_shortens_the_name_in_its_middle_never_the_progress(monkeypatch, tmp_path):
+def test_a_narrow_sidebar_shortens_the_name_in_its_middle(monkeypatch, tmp_path):
     addon, *_ = _load_addon(monkeypatch, tmp_path)
     fits = lambda n: (lambda text: len(text) <= n)
     name = "castle_courtyard_night_v12.blend"
-    assert addon.renderboy_fit_row(name, "12/240 · $0.31", fits(60)) == f"{name} · 12/240 · $0.31"
-    assert addon.renderboy_fit_row(name, "12/240 · $0.31", fits(40)) == "castle_c…ight_v12.blend · 12/240 · $0.31"
-    assert addon.renderboy_fit_row(name, "12/240 · $0.31", fits(30)) == "cas…v12.blend · 12/240 · $0.31"
-    for room in (40, 34, 30, 26):
-        text = addon.renderboy_fit_row(name, "12/240 · $0.31", fits(room))
-        shown, rest = text.split(" · ", 1)
-        assert rest == "12/240 · $0.31" and len(text) <= room and "…" in shown
-        assert shown.startswith("ca") and shown.endswith("end")
-    # Too narrow even for the shortest name: the progress and the cost alone, whole.
-    assert addon.renderboy_fit_row(name, "12/240 · $0.31", fits(20)) == "12/240 · $0.31"
-    # Only a failure's message is cut, at its end, once the name is as short as it goes.
-    text = addon.renderboy_fit_row(name, "The render reached its $0.20 spend limit.", fits(30), cut_rest=True)
-    assert text.startswith("cast…end · The render") and text.endswith("…") and len(text) <= 30
+    assert addon.renderboy_fit_name(name, fits(40)) == name
+    # The stem cut in its middle, the extension kept...
+    assert addon.renderboy_fit_name(name, fits(23)) == "castle_c…ight_v12.blend"
+    assert addon.renderboy_fit_name(name, fits(13)) == "cas…v12.blend"
+    # ...then the whole name cut, down to a few characters, then nothing (the tooltip names it).
+    assert addon.renderboy_fit_name(name, fits(9)) == "cast…lend"
+    assert addon.renderboy_fit_name(name, fits(7)) == ""
+    # A failure's reason, the line under the row, is cut at its end.
+    assert addon.renderboy_fit_end("The render reached its $0.20 spend limit.", fits(20)) == "The render reached…"
 
 
-def test_the_panel_fits_each_row_to_the_sidebar(rb, monkeypatch):
+def test_the_panel_fits_the_name_beside_the_status_and_buttons(rb, monkeypatch):
     addon, fake, scene, prefs = rb()
     addon._renderboy_jobs["job_abc123"] = fake.job("rendering", blend_name="castle_courtyard_night_v12.blend",
                                                    frames_done=1, created_at="2026-12-10")
-    rooms = []
-    monkeypatch.setattr(addon, "_renderboy_row_fits", lambda buttons: rooms.append(buttons) or (lambda t: len(t) <= 28))
-    row = next(i for i in _panel(addon, scene, prefs) if i.op == "blendermcp.renderboy_render_details")
-    assert row.text.endswith(" · 1/2 · $0.12") and "…" in row.text and len(row.text) <= 28
-    assert rooms == [2]  # beside its job page and Cancel buttons
-    assert "castle_courtyard_night_v12.blend" in row.details.split("\n")
+    asked = []
+    monkeypatch.setattr(addon, "_renderboy_row_fits",
+                        lambda buttons, status="": asked.append((buttons, status)) or (lambda t: len(t) <= 14))
+    panel = _panel(addon, scene, prefs)
+    assert _rows(panel) == [("cast…v12.blend", "1/2")]
+    assert asked == [(2, "1/2")]  # beside its status, its job page and Cancel
+    assert "castle_courtyard_night_v12.blend" in _tip(panel)
 
 
-def test_renderboys_icon_is_embedded_small_and_falls_back_to_a_built_in_one(monkeypatch, tmp_path):
-    import base64, struct
+class _FakePreview:
+    icon_id = 812
+
+
+def test_renderboys_icon_is_one_colour_and_follows_the_theme(monkeypatch, tmp_path):
     addon, *_ = _load_addon(monkeypatch, tmp_path)
-    png = base64.b64decode("".join(addon.RENDERBOY_ICON_PNG))
-    assert png[:8] == b"\x89PNG\r\n\x1a\n" and png[12:16] == b"IHDR"
-    assert struct.unpack(">IIBB", png[16:26]) == (64, 64, 8, 6)  # 64x64, 8-bit RGBA
-    assert len(png) < 4096
-    # Not loaded (or failed to): the title row keeps Blender's film-reel icon.
-    addon._renderboy_icons["previews"] = None
-    assert addon.renderboy_icon_args() == {"icon": "RENDER_ANIMATION"}
-    addon._renderboy_icons["previews"] = {"renderboy": types.SimpleNamespace(icon_id=0)}
-    assert addon.renderboy_icon_args() == {"icon": "RENDER_ANIMATION"}
-    addon._renderboy_icons["previews"] = {"renderboy": types.SimpleNamespace(icon_id=812)}
+    mask = [int(row, 16) for row in addon.RENDERBOY_ICON_MASK]
+    assert len(mask) == addon.RENDERBOY_ICON_SIZE == 32 and all(row < 2 ** 32 for row in mask)
+    assert 150 < sum(bin(row).count("1") for row in mask) < 700  # a silhouette, not a blank or a block
+    pixels = addon.renderboy_icon_pixels((0.1, 0.2, 0.3))
+    # Premultiplied, as an icon is drawn: the shape in the colour, clear is all zeros.
+    assert len(pixels) == 32 * 32 * 4
+    assert {tuple(pixels[i:i + 4]) for i in range(0, len(pixels), 4)} == {(0.1, 0.2, 0.3, 1.0), (0.0, 0.0, 0.0, 0.0)}
+    # Bottom row first, as Blender keeps pixels: the top row (blank here) is last.
+    assert pixels[-32 * 4:] == [0.0] * 32 * 4 and pixels[3::4].count(1.0) == sum(bin(r).count("1") for r in mask)
+    # Tinted with the theme's text colour, and again when the theme changes.
+    preview = _FakePreview()
+    addon._renderboy_icons.update(previews={"renderboy": preview}, colour=None)
+    monkeypatch.setattr(addon, "_renderboy_theme_text", lambda: (0.9, 0.9, 0.9))
     assert addon.renderboy_icon_args() == {"icon_value": 812}
+    first = preview.icon_pixels_float[3::4].index(1.0) * 4
+    assert preview.icon_pixels_float[first:first + 3] == [0.9, 0.9, 0.9] and preview.icon_size == (32, 32)
+    monkeypatch.setattr(addon, "_renderboy_theme_text", lambda: (0.1, 0.1, 0.1))
+    addon.renderboy_icon_args()
+    assert preview.icon_pixels_float[first:first + 3] == [0.1, 0.1, 0.1] == preview.image_pixels_float[first:first + 3]
+    # Not made (or failed to): the title row keeps Blender's film-reel icon.
+    addon._renderboy_icons.update(previews=None, colour=None)
+    assert addon.renderboy_icon_args() == {"icon": "RENDER_ANIMATION"}
+    preview.icon_id = 0
+    addon._renderboy_icons.update(previews={"renderboy": preview})
+    assert addon.renderboy_icon_args() == {"icon": "RENDER_ANIMATION"}
 
 
 def test_the_finished_render_opens_its_video_or_else_its_first_frame(monkeypatch, tmp_path):

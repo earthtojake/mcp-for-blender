@@ -749,10 +749,11 @@ RenderBoy credit. Tick **RenderBoy** under **Cloud Rendering** in the sidebar an
 **Connect RenderBoy**: your browser opens with a code to approve, and Blender is connected within a few
 seconds, with no key to copy. The sidebar then shows your credit beside RenderBoy's name (kept up to date while the
 panel is open), the render in progress (with its job page and **Cancel**) or the last render's result, then **Add
-credit** and **Disconnect** (its tooltip names the account). Each render is one line: its .blend's name, its progress
-and its cost so far ("castle.blend · 12/240 · $0.31"), the name shortened in its middle when the sidebar is narrow;
-hover or click it for the whole name, the state, the frames and the cost. A render that fails or is refused says why
-there too, with the fix in its tooltip.
+credit** and **Disconnect** (its tooltip names the account). Each render is one row: its .blend's name on the left
+(shortened in its middle when the sidebar is narrow) and where it is on the right: Preparing, Uploading 45%, Storing,
+Starting, 12/240 while it renders, Stopping, Done, Cancelled, Failed, Spend limit or No credit. Hover or click it for
+the whole name, the frames and the cost; a render that fails says why on the line underneath, with the fix in its
+tooltip.
 
 Ask for the final render ("render frames 1-120 in the cloud with 4 GPUs, at most $5") and the AI asks you to
 confirm the frames, GPUs and spend limit, since every render is a paid job; previews stay free and local.
