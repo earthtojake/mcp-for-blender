@@ -9128,31 +9128,60 @@ def renderboy_shutdown():
                 bpy.app.timers.unregister(timer)
 
 
-# RenderBoy's icon (its propeller cap) as one colour, like Blender's own icons:
-# a 32x32 mask, one row of 32 bits per hex string, top row first. It is tinted
-# with the theme's text colour, so it follows the theme as the built-in ones do.
-RENDERBOY_ICON_SIZE = 32
-RENDERBOY_ICON_MASK = (
-    "00000000", "0000f000", "007fffe0", "007fffe0",
-    "00006000", "00006000", "00006000", "0007fe00",
-    "001fff80", "003fffc0", "007fffe0", "007ffff0",
-    "00fffff0", "00fffff8", "00fffff8", "00fffff8",
-    "00fffff8", "00fffff8", "00fffff8", "00fffff8",
-    "00fffff8", "00fffff8", "00000000", "00000000",
-    "03fffff0", "0fffffc0", "3ffffe00", "7ffff000",
-    "7fff0000", "7fe00000", "00000000", "00000000",
+# RenderBoy's icon, its propeller cap, in one colour like Blender's own icons.
+# It is RenderBoy's logo (renderboy.dev/icon-192.png) on its own pixel grid,
+# each pixel's tone kept as an alpha level: the outline opaque, the cap, its
+# seam and the two propeller blades lighter or darker. One hex digit a pixel
+# (alpha = digit / 15), top row first. It is tinted with the theme's text
+# colour, so it follows the theme as the built-in icons do.
+RENDERBOY_ICON_SIZE = 34
+RENDERBOY_ICON_ALPHA = (
+    "0000000000000000000000000000000000",
+    "0000000000000000000000000000000000",
+    "000000000000000000ffffffffffff0000",
+    "000000000fffffffffbbbbbbbbbbbbff00",
+    "0000000ffffffffffff58bbbbbbbbbbbf0",
+    "000000fffffffffffff88eeeeeeeeeff00",
+    "0000000fffffffffffffffffffffff0000",
+    "000000000ffffffffffff0000000000000",
+    "000000000000000000f88f000000000000",
+    "0000000000000ffffffffffffff0000000",
+    "00000000000ff5558888888faaaff00000",
+    "0000000000f558888888888afaaaaf0000",
+    "000000000f5888888888888aafaaaaf000",
+    "00000000f588888888888888aafaaaaf00",
+    "0000000f5888888888888888aaafaaaaf0",
+    "0000000f5888888888888888aaafaaaaf0",
+    "0000000f5888888888888888aaaafaaaf0",
+    "000000f588888888888888888aaafaaaaf",
+    "000000f588888888888888888aaafaaaaf",
+    "000000f588888888888888888aaaafaaaf",
+    "000000f588888888888888888aaaafaaaf",
+    "000000f588888888888888888aaaaafaaf",
+    "000000fff8888888888888888aaaaafaff",
+    "000000f58fffffffffffffffffffffffff",
+    "00000f588888888888888888aaaaafff00",
+    "0000f588888888888888888aaaaaf00000",
+    "000f588888888888888888aaaaaf000000",
+    "00f555588888888888888aaaaaf0000000",
+    "0f55ffffff8888888888aaaaaf00000000",
+    "f5ff000000ff888888aaaaaaf000000000",
+    "ff0000000000ff888aaaaaff0000000000",
+    "00000000000000ff8aaaaf000000000000",
+    "0000000000000000fffff0000000000000",
+    "0000000000000000000000000000000000",
 )
 _renderboy_icons = {"previews": None, "colour": None}
 
 
 def renderboy_icon_pixels(colour):
-    """The mask as RGBA floats in `colour`, bottom row first as Blender keeps
+    """The icon as RGBA floats in `colour`, bottom row first as Blender keeps
     pixels, and premultiplied (an icon is drawn so): clear is all zeros."""
     pixels = []
-    for row in reversed(RENDERBOY_ICON_MASK):
-        bits = int(row, 16)
-        for x in range(RENDERBOY_ICON_SIZE - 1, -1, -1):
-            pixels += (*colour, 1.0) if bits >> x & 1 else (0.0, 0.0, 0.0, 0.0)
+    for row in reversed(RENDERBOY_ICON_ALPHA):
+        for digit in row:
+            alpha = int(digit, 16) / 15
+            pixels += (colour[0] * alpha, colour[1] * alpha, colour[2] * alpha, alpha)
     return pixels
 
 

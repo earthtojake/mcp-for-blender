@@ -902,22 +902,28 @@ class _FakePreview:
 
 def test_renderboys_icon_is_one_colour_and_follows_the_theme(monkeypatch, tmp_path):
     addon, *_ = _load_addon(monkeypatch, tmp_path)
-    mask = [int(row, 16) for row in addon.RENDERBOY_ICON_MASK]
-    assert len(mask) == addon.RENDERBOY_ICON_SIZE == 32 and all(row < 2 ** 32 for row in mask)
-    assert 150 < sum(bin(row).count("1") for row in mask) < 700  # a silhouette, not a blank or a block
+    n = addon.RENDERBOY_ICON_SIZE
+    alpha = [[int(digit, 16) for digit in row] for row in addon.RENDERBOY_ICON_ALPHA]
+    assert n == 34 and len(alpha) == n and all(len(row) == n for row in alpha)
+    # The logo's tones as alpha levels: its outline opaque, the fills in between, the rest clear.
+    levels = {v for row in alpha for v in row}
+    assert 0 in levels and 15 in levels and len(levels - {0, 15}) >= 4
+    assert 300 < sum(v > 0 for row in alpha for v in row) < 900
     pixels = addon.renderboy_icon_pixels((0.1, 0.2, 0.3))
-    # Premultiplied, as an icon is drawn: the shape in the colour, clear is all zeros.
-    assert len(pixels) == 32 * 32 * 4
-    assert {tuple(pixels[i:i + 4]) for i in range(0, len(pixels), 4)} == {(0.1, 0.2, 0.3, 1.0), (0.0, 0.0, 0.0, 0.0)}
-    # Bottom row first, as Blender keeps pixels: the top row (blank here) is last.
-    assert pixels[-32 * 4:] == [0.0] * 32 * 4 and pixels[3::4].count(1.0) == sum(bin(r).count("1") for r in mask)
+    # Premultiplied, as an icon is drawn: each pixel the colour times its alpha, clear all zeros.
+    assert len(pixels) == n * n * 4
+    for i in range(0, len(pixels), 4):
+        a = pixels[i + 3]
+        assert pixels[i:i + 3] == pytest.approx([0.1 * a, 0.2 * a, 0.3 * a])
+    # Bottom row first, as Blender keeps pixels.
+    assert pixels[3::4][:n] == [v / 15 for v in alpha[-1]] and pixels[3::4][-n:] == [v / 15 for v in alpha[0]]
     # Tinted with the theme's text colour, and again when the theme changes.
     preview = _FakePreview()
     addon._renderboy_icons.update(previews={"renderboy": preview}, colour=None)
     monkeypatch.setattr(addon, "_renderboy_theme_text", lambda: (0.9, 0.9, 0.9))
     assert addon.renderboy_icon_args() == {"icon_value": 812}
     first = preview.icon_pixels_float[3::4].index(1.0) * 4
-    assert preview.icon_pixels_float[first:first + 3] == [0.9, 0.9, 0.9] and preview.icon_size == (32, 32)
+    assert preview.icon_pixels_float[first:first + 3] == [0.9, 0.9, 0.9] and preview.icon_size == (n, n)
     monkeypatch.setattr(addon, "_renderboy_theme_text", lambda: (0.1, 0.1, 0.1))
     addon.renderboy_icon_args()
     assert preview.icon_pixels_float[first:first + 3] == [0.1, 0.1, 0.1] == preview.image_pixels_float[first:first + 3]
