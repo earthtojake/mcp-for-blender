@@ -7937,13 +7937,14 @@ def _renderboy_forget_renders():
     _renderboy_mark_dirty()
 
 
-def _renderboy_note_error(error, job_id=None, client=None):
-    """Keep a render's failure or refusal for the panel, as well as the agent."""
+def _renderboy_note_error(error, job_id=None, client=None, name=None):
+    """Keep a render's failure or refusal for the panel, as well as the agent.
+    `name` is the .blend's, for a refusal that never made a job."""
     if not isinstance(error, dict) or not _renderboy_current(client):
         return
     with _renderboy_lock:
         _renderboy_last_error.clear()
-        _renderboy_last_error.update(error=dict(error), job_id=job_id)
+        _renderboy_last_error.update(error=dict(error), job_id=job_id, name=name)
     _renderboy_mark_dirty()
 
 
@@ -8354,11 +8355,28 @@ def renderboy_disconnect():
     _renderboy_wake()
 
 
+def renderboy_money(usd):
+    """Money as RenderBoy writes it: dollars to the cent, a tie going to the
+    even cent, thousands grouped, and below zero "−$1.20" (the sign before the
+    dollar, and only when a digit isn't 0)."""
+    import decimal
+    if isinstance(usd, bool):
+        return "$?"
+    try:
+        value = decimal.Decimal(float(usd))
+    except (TypeError, ValueError):
+        return "$?"
+    if not value.is_finite():
+        return "$?"
+    text = f"{abs(value).quantize(decimal.Decimal('0.01'), rounding=decimal.ROUND_HALF_EVEN):,.2f}"
+    return f"−${text}" if value < 0 and any(c in "123456789" for c in text) else f"${text}"
+
+
 def renderboy_credit_label():
     account = _renderboy_account
     if account.get("credit_usd") is None:
         return ""
-    return f"${float(account['credit_usd']):,.2f}"
+    return renderboy_money(account["credit_usd"])
 
 
 def renderboy_disconnect_tooltip():
@@ -8401,6 +8419,23 @@ for scene in bpy.data.scenes:
             if secret.match(name):
                 del store[name]
                 stripped.add(name)
+# A render RenderBoy sent back and the add-on opened is on screen only: it
+# isn't sent back to be rendered (a video would be refused). One the scene
+# uses (a material, a world, a node tree) stays.
+results = []
+images = getattr(bpy.data, "images", None) or []
+shown = [image for image in images if image.get("blendermcp_renderboy_result")]
+if shown:
+    try:
+        users = bpy.data.user_map(subset=shown)
+    except Exception:
+        users = {}
+    for image in shown:
+        if any(getattr(user, "id_type", "") not in ("SCREEN", "WORKSPACE", "WINDOWMANAGER")
+               for user in users.get(image, ())):
+            continue
+        results.append(image.name)
+        bpy.data.images.remove(image)
 problems = []
 try:
     bpy.ops.file.pack_all()
@@ -8411,7 +8446,8 @@ try:
 except Exception as e:
     problems.append("bake: " + str(e).strip())
 bpy.ops.wm.save_as_mainfile(filepath=args["out"], compress=True, copy=True)
-print("RENDERBOY_PREPARED " + json.dumps({"stripped": sorted(stripped), "problems": problems}))
+print("RENDERBOY_PREPARED " + json.dumps({"stripped": sorted(stripped), "results_left_out": results,
+                                         "problems": problems}))
 '''
 
 
@@ -8649,7 +8685,7 @@ def _renderboy_submit_worker(client, submission, blender, source, name, body, wo
 
     def fail(error):
         update(state="failed", error=error)
-        _renderboy_note_error(error, client=client)
+        _renderboy_note_error(error, client=client, name=name)
         if error.get("code") in ("NOT_ENOUGH_CREDIT", "SPEND_LIMIT_TOO_LOW"):
             _renderboy_account_worker(client)
 
@@ -8705,7 +8741,7 @@ def renderboy_submit(frames=None, gpus=None, max_spend_usd=None, idempotency_key
     in the panel too."""
     reply = _renderboy_start(frames, gpus, max_spend_usd, idempotency_key)
     if reply.get("error") and not reply.get("submission"):
-        _renderboy_note_error(reply["error"])
+        _renderboy_note_error(reply["error"], name=_renderboy_blend_name())
         _renderboy_wake()
     return reply
 
@@ -8764,6 +8800,7 @@ def _renderboy_start(frames, gpus, max_spend_usd, idempotency_key):
         "job_id": None,
         "job": None,
         "request": {k: v for k, v in body.items() if k != "idempotency_key"},
+        "name": _renderboy_blend_name(),
     }
     with _renderboy_lock:
         _renderboy_submissions[submission["submission"]] = submission
@@ -8771,7 +8808,7 @@ def _renderboy_start(frames, gpus, max_spend_usd, idempotency_key):
         # A new render: the last one's failure is no longer news.
         _renderboy_last_error.clear()
     _renderboy_spawn(_renderboy_submit_worker, client, submission, bpy.app.binary_path, source,
-                     _renderboy_blend_name(), body, workdir)
+                     submission["name"], body, workdir)
     _renderboy_wake()
     return _renderboy_submission_reply(submission)
 
@@ -8981,6 +9018,8 @@ def _renderboy_show(path):
     """Open an image or a video in an Image Editor, fitted to it. Main thread
     only. The image's name, or None."""
     image = bpy.data.images.load(path, check_existing=True)
+    # Shown, not part of the scene: the next render leaves it out.
+    image["blendermcp_renderboy_result"] = True
     window, area = _renderboy_image_area(bpy.context.window_manager)
     if area is None:
         return None
@@ -9089,38 +9128,208 @@ def renderboy_shutdown():
                 bpy.app.timers.unregister(timer)
 
 
-RENDERBOY_PREPARING = {"preparing": "Packing the scene", "storing": "RenderBoy is storing the scene",
-                       "creating": "Creating the job"}
+# RenderBoy's own icon (its pixel-art propeller cap, renderboy.dev/icon-192.png),
+# 64x64 RGBA PNG, base64. The add-on is one file, so the picture travels inside it.
+RENDERBOY_ICON_PNG = (
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAACB0lEQVR42u2aMUvDQBTHX6RTDcFZ6CLO3exHEBycBAc/gnNHQQTH"
+    "rm5+gm7i0F0XiejQSay4KAUnpcSuOiWk56V9zb27nM3/P6UtlLz3fu9/75IjgiAIguqrwJcbWW82fyT/73s6ZcW2BgI8qeJ+71U0"
+    "sOvuFouGQDLg5LZjdtdXu0RE9HnzQEREx4cXosnQJaL2LdAwqb5xxRWllU/1FN+V/q9R/4jVAjBBSQ+4720a3cxOd+x8GfRmFTAJ"
+    "wkRoAZ8mwbfO3sx3rXhgnQIQ8B/nfEmvCFwEnXRPFq75i3T5PCIionYY/fnt4P2xdDLQArYqn6/6stXWKR5/EBHRMJloKVBpwHa4"
+    "qu1wWnmJqusISCko8oM8CRwKAmnspQM3SQSnHdACkoZnu/oqAXkSyhpj7QlAAlYhiHYY0TCZZKYIAlyYoM01v6wRlpkN4AF1T0Bj"
+    "VQJJ0ee0AghAApCA1U1AO4yywci6CYa985nP6mNtXzQvGZgEJSfBVjzwJrDTje3s+uzrJbvGJGhKgMvHX9x9gDrvqxI5IlPF058y"
+    "gePFiI0W8G3ry9nmggAJAnSvufJy+Q5Asu8XJkAXuDr1FUliGnQROFqgiIC84eWrzs22ehiCSwTH7EwNDwRwCVi26lwidDQsO9lJ"
+    "H5pyekpMl4x5CZDGHS1QNQHzzFInnBSFIAiCIKv6BVV0I5lnPjDfAAAAAElFTkSuQmCC"
+)
+_renderboy_icons = {"previews": None}
 
 
-def _renderboy_draw_job(col, job, error=None):
-    """A render in one line: its state, frames and cost, or why it failed, with
-    icon buttons for its job page and, while it runs, Cancel."""
-    row = col.row(align=True)
+def renderboy_load_icon():
+    """Load RenderBoy's icon into a preview collection. Never raises: on any
+    failure the title row keeps a built-in icon."""
+    renderboy_free_icon()
+    try:
+        import bpy.utils.previews
+        path = os.path.join(tempfile.gettempdir(), "blendermcp-renderboy-icon.png")
+        with open(path, "wb") as f:
+            f.write(base64.b64decode("".join(RENDERBOY_ICON_PNG)))
+        previews = bpy.utils.previews.new()
+        previews.load("renderboy", path, 'IMAGE')
+        _renderboy_icons["previews"] = previews
+    except Exception as e:
+        print(f"RenderBoy icon not loaded: {e}")
+
+
+def renderboy_free_icon():
+    previews = _renderboy_icons.pop("previews", None)
+    _renderboy_icons["previews"] = None
+    if previews is not None:
+        with suppress(Exception):
+            import bpy.utils.previews
+            bpy.utils.previews.remove(previews)
+
+
+def renderboy_icon_args():
+    """The title row's icon: RenderBoy's own, else the built-in film reel."""
+    with suppress(Exception):
+        icon_id = _renderboy_icons["previews"]["renderboy"].icon_id
+        if icon_id:
+            return {"icon_value": icon_id}
+    return {"icon": 'RENDER_ANIMATION'}
+
+
+# An upload's progress, as short as the row says it.
+RENDERBOY_PREPARING = {"preparing": "Preparing", "storing": "Storing", "creating": "Starting"}
+RENDERBOY_JOB_ICONS = {"queued": 'TIME', "preparing": 'TIME', "stopping": 'PAUSE', "done": 'CHECKMARK',
+                       "cancelled": 'CANCEL', "failed": 'ERROR'}
+
+
+def _renderboy_middle(text, keep):
+    """`text` in `keep` characters, the "…" in its middle."""
+    if len(text) <= keep:
+        return text
+    head = max(1, keep // 2)
+    tail = max(0, keep - 1 - head)
+    return text[:head] + "…" + (text[len(text) - tail:] if tail else "")
+
+
+RENDERBOY_NAME_MIN = 8
+
+
+def renderboy_fit_row(name, rest, fits, cut_rest=False):
+    """"name · rest" as it fits, `fits(text)` saying whether it does: the name is
+    cut in its middle, down to a few characters, then left out; never `rest`
+    (the progress and the cost). Only a failure's message (`cut_rest`) is cut,
+    at its end."""
+    stem, dot, ext = name.rpartition(".")
+    # The name whole; then its stem cut in its middle, the extension kept
+    # ("castle…v12.blend"); then, narrower still, the whole name cut.
+    shorter = [name]
+    if dot and stem and len(ext) <= 6:
+        shorter += [_renderboy_middle(stem, keep) + dot + ext for keep in range(len(stem) - 1, 3, -1)]
+    shorter += [_renderboy_middle(name, keep) for keep in range(len(name) - 1, RENDERBOY_NAME_MIN - 1, -1)]
+    short = name
+    for short in shorter:
+        text = f"{short} · {rest}" if rest else short
+        if fits(text):
+            return text
+    if cut_rest and rest:
+        for keep in range(len(rest) - 1, 7, -1):
+            text = f"{short} · {rest[:keep].rstrip()}…"
+            if fits(text):
+                return text
+    # Narrower still: the progress and the cost alone (the tooltip names the file).
+    return f"{short} · {rest}" if not rest or cut_rest else rest
+
+
+def _renderboy_text_px(text, ui_scale):
+    """How wide `text` is drawn in the sidebar, in pixels."""
+    try:
+        import blf
+        blf.size(0, bpy.context.preferences.ui_styles[0].widget.points * ui_scale)
+        return blf.dimensions(0, text)[0]
+    except Exception:
+        return len(text) * 7 * ui_scale
+
+
+def _renderboy_row_fits(buttons):
+    """Whether a row's text fits the sidebar beside its icon and `buttons` icon
+    buttons; anything fits where the width isn't known."""
+    try:
+        ui_scale = bpy.context.preferences.system.ui_scale
+        width = bpy.context.region.width
+    except Exception:
+        return lambda text: True
+    # The region's tab column, the panel's and the box's margins, the row's icon
+    # and the text's padding, then its icon buttons (measured in Blender 5.2).
+    room = width - (92 + 21 * buttons) * ui_scale
+    return lambda text: _renderboy_text_px(text, ui_scale) <= room
+
+
+def renderboy_render_line(job, error=None):
+    """A render's one line before its name is fitted: (name, rest, icon, failed).
+    `rest` is the shortest progress and the cost, since the icon says the state."""
+    name = job.get("blend_name") or job.get("name") or "scene.blend"
     state = job.get("state") or ""
     if error is None and state == "failed" and isinstance(job.get("error"), dict):
         error = job["error"]
     if error:
-        _renderboy_draw_error(row, error)
+        message = str(error.get("message") or error.get("code") or "Failed")
+        # "castle.blend uses what…": the row names the file already.
+        if message.startswith(name + " "):
+            message = message[len(name) + 1:]
+        return name, message, 'ERROR', True
+    total = job.get("frames_total")
+    if state in ("rendering", "finishing", "done", "cancelled") and total:
+        progress = f"{job.get('frames_done') or 0}/{total}"
     else:
-        frames = f" {job.get('frames_done') or 0}/{job['frames_total']}" if job.get("frames_total") else ""
-        cost = f" · ${float(job.get('cost_usd') or 0):.2f}"
-        icon = 'CHECKMARK' if state == "done" else 'CANCEL' if state == "cancelled" else 'RENDER_ANIMATION'
-        row.label(text=f"{state.capitalize()}{frames}{cost}", icon=icon)
-    if job.get("page_url"):
-        row.operator("wm.url_open", text="", icon='URL').url = job["page_url"]
-    if state not in RENDERBOY_FINAL_STATES and state != "stopping" and job.get("job_id"):
-        row.operator("blendermcp.renderboy_cancel_job", text="", icon='CANCEL').job_id = job["job_id"]
+        progress = state.capitalize() or "Starting"
+    # No cost on a render that hasn't spent anything yet.
+    if job.get("cost_usd"):
+        progress += f" · {renderboy_money(job['cost_usd'])}"
+    return name, progress, RENDERBOY_JOB_ICONS.get(state, 'RENDER_ANIMATION'), False
 
 
-def _renderboy_draw_error(row, error):
-    """"Failed: <message>" in one line; its tooltip, and a click, give the message and the fix."""
+def renderboy_render_details(job, error=None):
+    """The row's tooltip: the whole name, the state, the frames and the cost, and
+    for a failure its message and fix."""
+    name = job.get("blend_name") or job.get("name") or "scene.blend"
+    state = job.get("state") or ""
+    if error is None and state == "failed" and isinstance(job.get("error"), dict):
+        error = job["error"]
+    lines = [name]
+    if job.get("job_id"):
+        lines.append(f"Job {job['job_id']}")
+    if state:
+        lines.append(f"State: {state}")
+    if job.get("frames_total"):
+        lines.append(f"Frames: {job.get('frames_done') or 0} of {job['frames_total']} rendered")
+    if job.get("cost_usd") is not None and job.get("job_id"):
+        spent = renderboy_money(job["cost_usd"])
+        lines.append(f"Cost: {spent}" if state in RENDERBOY_FINAL_STATES else f"Cost: {spent} so far")
+    if job.get("max_spend_usd") is not None:
+        lines.append(f"Spend limit: {renderboy_money(job['max_spend_usd'])}")
+    if error:
+        lines.append(f"Failed: {error.get('message') or error.get('code') or 'Unknown error'}")
+        if error.get("fix"):
+            lines.append(f"Fix: {error['fix']}")
+    return lines
+
+
+def _renderboy_draw_line(row, job, error=None, buttons=0):
+    """The row's text: the .blend's name, fitted, then the progress and cost; its
+    tooltip, and a click, give everything."""
+    name, rest, icon, failed = renderboy_render_line(job, error)
     sub = row.row(align=True)
-    sub.alert = True
-    message = str(error.get("message") or error.get("code") or "Unknown error")
-    op = sub.operator("blendermcp.renderboy_show_error", text=f"Failed: {message}", icon='ERROR', emboss=False)
-    op.message = message
-    op.fix = str(error.get("fix") or "")
+    sub.alignment = 'LEFT'  # the text from the left, as a label's
+    sub.alert = failed
+    text = renderboy_fit_row(name, rest, _renderboy_row_fits(buttons), cut_rest=failed)
+    op = sub.operator("blendermcp.renderboy_render_details", text=text, icon=icon, emboss=False)
+    op.details = "\n".join(renderboy_render_details(job, error))
+    op.failed = failed
+
+
+def _renderboy_draw_job(col, job, error=None):
+    """A render in one line, with icon buttons for its job page and, while it
+    runs, Cancel."""
+    row = col.row(align=True)
+    state = job.get("state") or ""
+    page = bool(job.get("page_url"))
+    cancel = state not in RENDERBOY_FINAL_STATES and state != "stopping" and bool(job.get("job_id"))
+    _renderboy_draw_line(row, job, error, buttons=page + cancel)
+    buttons = row.row(align=True)
+    buttons.alignment = 'RIGHT'
+    if page:
+        buttons.operator("wm.url_open", text="", icon='URL').url = job["page_url"]
+    if cancel:
+        buttons.operator("blendermcp.renderboy_cancel_job", text="", icon='CANCEL').job_id = job["job_id"]
+
+
+def _renderboy_upload_job(submission):
+    """An upload in progress, as a row draws it: its file and its progress."""
+    sent, size, state = submission.get("bytes_sent") or 0, submission.get("size"), submission.get("state")
+    progress = f"Uploading {sent * 100 // size}%" if state == "uploading" and size else \
+        RENDERBOY_PREPARING.get(state, "Preparing")
+    return {"name": submission.get("name"), "state": progress}
 
 
 def renderboy_draw_panel(layout, scene, prefs):
@@ -9135,7 +9344,7 @@ def renderboy_draw_panel(layout, scene, prefs):
     box = layout.box()
     row = box.row()
     row.prop(scene, "blendermcp_use_renderboy", text="")
-    row.label(text="RenderBoy", icon='RENDER_ANIMATION')
+    row.label(text="RenderBoy", **renderboy_icon_args())
     if connected:
         # The credit, loaded again when the panel is shown and it is a minute old.
         with suppress(Exception):
@@ -9188,10 +9397,13 @@ def renderboy_draw_panel(layout, scene, prefs):
     if preparing or running:
         col.separator()
         for submission in preparing:
-            sent, size = submission.get("bytes_sent") or 0, submission.get("size")
-            text = f"Uploading {sent * 100 // size}%" if submission["state"] == "uploading" and size else \
-                RENDERBOY_PREPARING.get(submission["state"], "Preparing")
-            col.label(text=text, icon='EXPORT')
+            upload = _renderboy_upload_job(submission)
+            text = renderboy_fit_row(upload["name"] or "scene.blend", upload["state"], _renderboy_row_fits(0))
+            row = col.row(align=True)
+            row.alignment = 'LEFT'
+            op = row.operator("blendermcp.renderboy_render_details", text=text, icon='EXPORT', emboss=False)
+            op.details = "\n".join([upload["name"] or "scene.blend", upload["state"],
+                                    str(submission.get("detail") or "")]).strip()
         for job in running:
             _renderboy_draw_job(col, job, error if last.get("job_id") == job.get("job_id") else None)
     elif error:
@@ -9200,7 +9412,7 @@ def renderboy_draw_panel(layout, scene, prefs):
         if job:
             _renderboy_draw_job(col, job, error)
         else:
-            _renderboy_draw_error(col.row(align=True), error)
+            _renderboy_draw_line(col.row(align=True), {"name": last.get("name")}, error)
     elif jobs:
         col.separator()
         _renderboy_draw_job(col, jobs[0])
@@ -9304,31 +9516,29 @@ class BLENDERMCP_OT_RenderBoyAddCredit(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class BLENDERMCP_OT_RenderBoyShowError(bpy.types.Operator):
-    bl_idname = "blendermcp.renderboy_show_error"
-    bl_label = "Render Failed"
-    bl_description = "Why the render failed, and what to do"
+class BLENDERMCP_OT_RenderBoyRenderDetails(bpy.types.Operator):
+    bl_idname = "blendermcp.renderboy_render_details"
+    bl_label = "Render"
+    bl_description = "The render's file, state, frames and cost"
     bl_options = {'INTERNAL'}
 
-    message: bpy.props.StringProperty()
-    fix: bpy.props.StringProperty()
+    details: bpy.props.StringProperty()
+    failed: bpy.props.BoolProperty()
 
     @classmethod
     def description(cls, context, properties):
-        return f"{properties.message}\n\nFix: {properties.fix}" if properties.fix else properties.message
+        return properties.details
 
     def execute(self, context):
-        message, fix = self.message, self.fix
+        lines, failed = self.details.split("\n"), self.failed
 
         def draw(menu, _context):
-            for line in textwrap.wrap(message, 64):
-                menu.layout.label(text=line)
-            if fix:
-                menu.layout.separator()
-                for line in textwrap.wrap("Fix: " + fix, 64):
-                    menu.layout.label(text=line)
+            for line in lines:
+                for part in textwrap.wrap(line, 64) or [""]:
+                    menu.layout.label(text=part)
 
-        context.window_manager.popup_menu(draw, title="Render failed", icon='ERROR')
+        context.window_manager.popup_menu(draw, title="Render failed" if failed else "Render",
+                                          icon='ERROR' if failed else 'RENDER_ANIMATION')
         return {'FINISHED'}
 
 
@@ -9337,7 +9547,7 @@ RENDERBOY_CLASSES = (
     BLENDERMCP_OT_RenderBoyCancelConnect,
     BLENDERMCP_OT_RenderBoyOpenLink,
     BLENDERMCP_OT_RenderBoyDisconnect,
-    BLENDERMCP_OT_RenderBoyShowError,
+    BLENDERMCP_OT_RenderBoyRenderDetails,
     BLENDERMCP_OT_RenderBoyCancelJob,
     BLENDERMCP_OT_RenderBoyAddCredit,
 )
@@ -10326,6 +10536,7 @@ def register():
     _renderboy_stop.clear()
     _renderboy_ui["refreshed_at"] = float("-inf")
     bpy.app.timers.register(_renderboy_credit_timer, first_interval=2.0)
+    renderboy_load_icon()
 
     # Off the register path: no network until Blender has finished starting.
     bpy.app.timers.register(_addon_update_check_on_startup, first_interval=5.0)
@@ -10357,6 +10568,7 @@ def unregister():
         if bpy.app.timers.is_registered(timer):
             bpy.app.timers.unregister(timer)
     renderboy_shutdown()
+    renderboy_free_icon()
     for cls in RENDERBOY_CLASSES:
         bpy.utils.unregister_class(cls)
     for cls in PREMIUM_CLASSES:

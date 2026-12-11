@@ -747,9 +747,12 @@ and paste the key.
 [RenderBoy](https://renderboy.dev) renders the open scene with Cycles on cloud GPUs, paid from your own
 RenderBoy credit. Tick **RenderBoy** under **Cloud Rendering** in the sidebar and click
 **Connect RenderBoy**: your browser opens with a code to approve, and Blender is connected within a few
-seconds, with no key to copy. The sidebar then shows your credit (kept up to date while the panel is open), **Add
-credit** and **Disconnect** (its tooltip names the account), and below them the render in progress (with its job page
-and **Cancel**) or the last render's result. A render that fails or is refused says why there too; hover or click it for the fix.
+seconds, with no key to copy. The sidebar then shows your credit beside RenderBoy's name (kept up to date while the
+panel is open), the render in progress (with its job page and **Cancel**) or the last render's result, then **Add
+credit** and **Disconnect** (its tooltip names the account). Each render is one line: its .blend's name, its progress
+and its cost so far ("castle.blend · 12/240 · $0.31"), the name shortened in its middle when the sidebar is narrow;
+hover or click it for the whole name, the state, the frames and the cost. A render that fails or is refused says why
+there too, with the fix in its tooltip.
 
 Ask for the final render ("render frames 1-120 in the cloud with 4 GPUs, at most $5") and the AI asks you to
 confirm the frames, GPUs and spend limit, since every render is a paid job; previews stay free and local.
@@ -757,7 +760,7 @@ confirm the frames, GPUs and spend limit, since every render is a paid job; prev
 keys from that copy in a background Blender, and uploads it; your open file is not changed. It waits for the render,
 and when it ends downloads every frame (and the video, when the scene's output is a movie) into a `renders/<job id>`
 folder next to the .blend and opens the video, or else the first frame, in an Image Editor (one already open, else
-half of the 3D View), fitted to it. A long render returns a handle the AI passes back to keep waiting, and asking
+half of the 3D View), fitted to it; a render opened this way is left out of the next upload. A long render returns a handle the AI passes back to keep waiting, and asking
 again for the same render resumes it rather than paying twice. RenderBoy reads files saved by Blender 5.2 or older, and
 renders Cycles only.
 
