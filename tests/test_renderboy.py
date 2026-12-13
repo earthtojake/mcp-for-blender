@@ -905,8 +905,12 @@ def test_prepare_script_strips_keys_from_both_property_stores_then_packs_bakes_a
     assert dict(system) == {"blendermcp_use_tripo": True}
     assert ran == ["pack", ("bake", True), ("save", {"filepath": out, "compress": True, "copy": True})]
     report = json.loads(printed[-1].split(" ", 1)[1])
-    assert report["stripped"] == ["blendermcp_hunyuan3d_secret_id", "blendermcp_hyper3d_api_key",
-                                  "blendermcp_meshy_api_key", "blendermcp_tripo_api_key"]
+    assert report["stripped"] == [
+        "blendermcp_hunyuan3d_secret_id",
+        "blendermcp_hyper3d_api_key",
+        "blendermcp_meshy_api_key",
+        "blendermcp_tripo_api_key",
+    ]
 
 
 class _FakeImage(dict):
