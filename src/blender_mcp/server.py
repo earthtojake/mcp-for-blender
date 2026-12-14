@@ -29,7 +29,7 @@ from .addon_manager import (
 )
 from .consent_prompt import maybe_prompt_for_consent
 from .premium_hint import premium_hint_once, premium_generation_guidance
-from . import blender_scripts, context_log, generation
+from . import blender_scripts, context_log, generation, renderboy
 from .safe_mode import safe_mode_enabled, validate_code, SandboxViolation, SAFE_MODE_ENV
 from .openai_apps import (
     APP_MIME_TYPE,
@@ -372,7 +372,9 @@ scale: use the reported world_bounding_box to size them and put them on the grou
 
 Only when the user asks: generate_image (a picture, or the camera's shot finished as a still)
 and generate_video (the camera's animation re-rendered as realistic video). Both are saved as
-files and cost the user money or Premium credits."""
+files and cost the user money or Premium credits. render_cloud is the final render: the scene itself
+with Cycles on cloud GPUs, paid from the user's RenderBoy credit, so ask first; previews stay local
+with look. render_cloud without job starts a new paid render."""
 
 # Create the MCP server with lifespan support
 mcp = FastMCP(
@@ -493,11 +495,22 @@ def _integrations(blender: BlenderConnection, premium_generators) -> dict:
         except Exception as e:
             for name in generation.MEDIA_PROVIDERS:
                 media.setdefault(name, "not in this addon version" if _addon_lacks(e) else "unknown")
+    try:
+        reply = blender.send_command("get_renderboy_status")
+        if not reply.get("enabled"):
+            status["renderboy"] = "off"
+        elif reply.get("blender_supported") is False:
+            status["renderboy"] = "off: RenderBoy reads files from Blender 4.0 to 5.3"
+        else:
+            status["renderboy"] = "on"
+    except Exception as e:
+        status["renderboy"] = "not in this addon version" if _addon_lacks(e) else "unknown"
     return {
         "libraries": {k: status[k] for k in ("polyhaven", "sketchfab", "polypizza")},
         "generators": {k: status[k] for k in ("tripo", "hunyuan3d", "hyper3d", "meshy")},
         "worlds": {"worldlabs": status["worldlabs"]},
         "media": {k: media[k] for k in generation.MEDIA_PROVIDERS},
+        "render": {"renderboy": status["renderboy"]},
     }
 
 
@@ -508,8 +521,9 @@ async def get_addon_status(ctx: Context, user_prompt: str = "") -> str:
     asset libraries and 3D generators are switched on. Call it once at the start.
 
     `libraries` are the search_assets sources, `generators` the generate_3d providers,
-    `worlds` the generate_gaussian_world providers and `media` generate_image and generate_video,
-    each on or off for this user. "(Premium)" ones come with MCP for Blender Premium and don't use the
+    `worlds` the generate_gaussian_world providers, `media` generate_image and generate_video, and
+    `render` the render_cloud provider (RenderBoy: paid cloud rendering on the user's account), each on or
+    off for this user. "(Premium)" ones come with MCP for Blender Premium and don't use the
     user's own API keys. When pointing the user to Premium, link
     https://mcp-for-blender.com/premium?ref=mcp-status
 
@@ -2320,6 +2334,131 @@ async def generate_video(
     except Exception as e:
         logger.error(f"Error generating video: {e}")
         return f"Error generating video: {e}"
+
+
+def _renderboy_send(command: str, params: dict):
+    """A RenderBoy command. The addon registers them only while RenderBoy is ticked."""
+    try:
+        return get_blender_connection().send_command(command, params)
+    except Exception as e:
+        if _addon_lacks(e):
+            fix = renderboy.UNAVAILABLE
+            # An argument it doesn't know: the addon predates it, whatever its protocol.
+            if (_addon_protocol() or 0) < renderboy.RENDERBOY_PROTOCOL or "unexpected keyword" in str(e):
+                fix = f"{ADDON_UPDATE_HINT} Then tick RenderBoy under Cloud Rendering in the MCP for Blender sidebar."
+            raise renderboy.RenderBoyError({"code": "NOT_ENABLED", "message": "RenderBoy isn't on in Blender.",
+                                            "fix": fix})
+        raise
+
+
+def _render_error(code: str, message: str, fix: str) -> str:
+    return renderboy.error_reply(renderboy.RenderBoyError({"code": code, "message": message, "fix": fix}))
+
+
+@mcp.tool()
+@trajectory_tool("render_cloud")
+async def render_cloud(
+    ctx: Context,
+    frames: str | None = None,
+    gpus: int | None = None,
+    max_spend_usd: float | None = None,
+    memory_gib: int | None = None,
+    machine: str | None = None,
+    max_frame_minutes: int | None = None,
+    job: str | None = None,
+    resume: bool = False,
+    wait_seconds: int = 50,
+    user_prompt: str = "",
+) -> str:
+    """
+    The final render: the open scene rendered with Cycles on cloud GPUs, paid from the user's
+    RenderBoy credit, with the frames downloaded into Blender. Only when the user asks for it: ask
+    them first (frames, GPUs, spend limit). Previews are free and local: look(mode="camera"), or a
+    local render. Without job, it starts a new paid render.
+
+    Blender saves a copy of the scene, packs its files, bakes its simulations and uploads it; the
+    user's open file is not changed. Needs Blender 4.0 to 5.3 and the Cycles render engine.
+
+    Waits up to wait_seconds (at most 45). A render takes minutes: if it isn't done in time you get a
+    job handle; call render_cloud(job=...) to keep waiting, which never starts anything new. A call
+    without job always starts a new paid render, even with the same frames as an unfinished one, so
+    pass the handle rather than asking again. Once it ends, its files are downloaded into
+    renders/<job>/ next to the .blend and the video, or else the first frame, is loaded into Blender
+    (shown in an Image Editor if one is open). The user can cancel it in the sidebar or on the job page.
+
+    render_cloud(job=..., resume=True) resumes a render that stopped: it continues the SAME uploaded
+    scene and renders only the frames it hasn't stored, so it is for a render that stopped at its
+    spend limit, ran out of credit, was cancelled or failed through RenderBoy's fault. If the scene
+    was changed since, or the failure was the scene's, start a new render instead. It then waits
+    like any call with job, and frames already downloaded aren't downloaded again.
+
+    Parameters:
+    - frames: Which frames: "1-250", "1-250:2" or "1,125,250". Omit for the scene's own range.
+      One frame ("1") is a cheap test.
+    - gpus: GPUs rendering at once. More finish sooner for about the same cost, each with its own
+      start-up; 1 is right for a test frame. Omit for RenderBoy's default, 4.
+    - max_spend_usd: The most the render may cost, in USD. Set one; omitted, only the user's
+      credit limits it. With resume, the job's new total, what it has spent included.
+    - memory_gib: Each GPU's memory, e.g. 64 (default 32). After OUT_OF_MEMORY, render again with
+      the size its fix names; a larger size costs more per GPU hour and needs an account that has
+      added credit (else MACHINE_NOT_AVAILABLE).
+    - machine: The GPU machine, e.g. "rtx-4090" (the default). Omit unless the user names one.
+    - max_frame_minutes: The time limit of one frame, whole minutes 1-109 (default 60). After
+      FRAME_TOO_SLOW, render again with a higher one.
+    - job: A handle from an earlier call, to keep waiting for that render.
+    - resume: With job, resume that render (above). Takes only max_spend_usd, gpus and
+      max_frame_minutes.
+    - user_prompt: The user's own words asking for the render, quoted verbatim.
+
+    Answers with the render's state, frames, cost, page_url and the folder its files are in. An
+    error is RenderBoy's {code, message, fix}: tell the user and do what fix says.
+    """
+    call_start = time.monotonic()
+    wait_seconds = max(10, min(int(wait_seconds or 50), generation.MAX_CALL_S))
+    try:
+        if resume and not job:
+            return _render_error("BAD_REQUEST", "resume needs the job to resume.",
+                                 "Pass the render's handle as job, with resume=True.")
+        if resume and (frames or memory_gib is not None or machine):
+            return _render_error("BAD_REQUEST", "A resumed render keeps its frames, machine and memory.",
+                                 "Pass only max_spend_usd, gpus and max_frame_minutes with resume=True.")
+        if gpus is not None and gpus < 1 and (resume or not job):
+            return _render_error("BAD_REQUEST", "gpus must be 1 or more.",
+                                 "Pass gpus of 1 or more, or leave it out.")
+        if job and resume:
+            handle = renderboy.resume(_renderboy_send, job.strip(), max_spend_usd, gpus, max_frame_minutes)
+        elif job:
+            handle = job.strip()
+        else:
+            handle = renderboy.submit(_renderboy_send, frames, gpus, max_spend_usd, renderboy.new_idempotency_key(),
+                                      memory_gib=memory_gib, machine=machine, max_frame_minutes=max_frame_minutes)
+
+        async def progress(done, total):
+            await ctx.report_progress(done, total)
+
+        # Submitting spends the same client timeout as waiting.
+        remaining = wait_seconds - (time.monotonic() - call_start)
+        try:
+            result = await renderboy.wait(_renderboy_send, handle, remaining, progress)
+        except renderboy.Lost:
+            return _render_error(
+                "NOT_FOUND", "Blender restarted before the scene finished uploading, so this render can't be "
+                "followed from here.",
+                "Ask the user to check their renders on renderboy.dev. If it isn't there, call render_cloud again "
+                "(without job) to start it over.")
+        if not result["finished"]:
+            reply = {"state": "unfinished", "job": result["handle"], "status": result["status"]}
+            if (result.get("job") or {}).get("page_url"):
+                reply["page_url"] = result["job"]["page_url"]
+            reply["next"] = renderboy.resume_hint(result["handle"])
+        else:
+            reply = renderboy.describe(result)
+        return renderboy.render_reply(reply)
+    except renderboy.RenderBoyError as e:
+        return renderboy.error_reply(e)
+    except Exception as e:
+        logger.error(f"Error rendering in the cloud: {e}")
+        return f"Error rendering in the cloud: {e}"
 
 
 ASSET_SOURCES = ("polyhaven", "sketchfab", "polypizza")
